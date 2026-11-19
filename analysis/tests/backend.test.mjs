@@ -1,0 +1,135 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { once } from 'node:events';
+import { openDatabase } from '../server/db.ts';
+import { getPairingToken, saveModelConfig, getModelConfig, publicModelConfig } from '../server/settings.ts';
+import { createWorkbenchServer } from '../server/index.ts';
+import { projectRoot } from '../server/media.ts';
+
+const sample = (id, time, likes = 1) => ({ aweme_id: id, desc: `素材-${id}`, _updatedAt: time, _collectedAt: time, _batchId: 'collection-1', author: { sec_uid: 'author-1', nickname: '测试作者' }, statistics: { digg_count: likes } });
+const result = { model: 'test-model', promptVersion: 'contract-only', report: { headline: '仅供存储契约测试' }, artifacts: {} };
+async function fixture(t) {
+  const parent = path.join(projectRoot, 'test-output'); await mkdir(parent, { recursive: true });
+  const directory = await mkdtemp(path.join(parent, 'backend-'));
+  const store = openDatabase(directory);
+  t.after(async () => { store.close(); if (directory.startsWith(parent + path.sep)) await rm(directory, { recursive: true, force: true }); });
+  return store;
+}
+
+test('SQLite同步修订幂等、跨来源旧记录保护、缺失字段保留、批次关联与分页', async t => {
+  const store = await fixture(t);
+  const at = Date.now();
+  const change = { kind: 'video', id: 'v1', revision: 1, data: sample('v1', at, 10) };
+  assert.equal(store.sync('source-A', [change]).updated, 1);
+  assert.equal(store.sync('source-A', [change]).ignored, 1);
+  store.sync('source-A', [{ ...change, revision: 3, data: sample('v1', at + 100, 87) }]);
+  store.sync('source-A', [{ ...change, revision: 2, data: sample('v1', at + 50, 22) }]);
+  assert.equal(store.getVideo('v1').likes, 87);
+  store.sync('source-B', [{ ...change, revision: 99, data: sample('v1', at - 100, 2) }]);
+  assert.equal(store.getVideo('v1').likes, 87);
+  store.sync('source-A', [{ ...change, revision: 4, data: { aweme_id: 'v1', _updatedAt: at + 200, statistics: { digg_count: null }, localMediaPath: '../../secret' } }]);
+  assert.equal(store.getVideo('v1').likes, 87);
+  assert.equal(store.getVideo('v1').localMediaPath, null);
+  store.sync('source-A', [{ kind: 'batch', id: 'collection-1', revision: 5, data: { id: 'collection-1', label: '采集批次', videoIds: ['v1'] } }, { kind: 'video', id: 'v2', revision: 6, data: sample('v2', at + 300, 100) }]);
+  assert.equal(store.listVideos({ batchId: 'collection-1' }).total, 2);
+  assert.equal(store.listVideos({ sort: 'oldest' }).items[0].id, 'v1');
+  assert.equal(store.listVideos({ sort: 'likes', limit: 1 }).items[0].id, 'v2');
+  assert.equal(store.listVideos({ search: '素材-%' }).total, 0, '搜索通配符应按原文处理');
+  const reopened = openDatabase(store.dataDir);
+  assert.equal(reopened.listVideos().total, 2); reopened.close();
+});
+
+test('租约恢复隔离旧执行代次，任务完成幂等且每次重新分析生成新版本', async t => {
+  const store = await fixture(t); store.upsertEntity('video', 'v', sample('v', Date.now()));
+  const batch = store.createAnalysis(['v']);
+  assert.throws(() => store.createAnalysis(['v']), /执行|处理|任务/);
+  const old = store.claimNextJob();
+  store.db.prepare('UPDATE jobs SET lease_until=? WHERE id=?').run(Date.now() - 1, old.id);
+  const active = store.claimNextJob();
+  assert.equal(active.id, old.id); assert.equal(active.attempt, old.attempt + 1);
+  assert.equal(store.updateJob(old.id, { stage: 'old' }, old.attempt), false);
+  assert.equal(store.failJob(old.id, '旧执行错误', old.attempt), false);
+  assert.throws(() => store.completeJob(old.id, result, old.attempt), /租约/);
+  const first = store.completeJob(active.id, result, active.attempt);
+  assert.equal(store.completeJob(active.id, result, active.attempt).id, first.id);
+  store.createAnalysis(['v']); const next = store.claimNextJob(); store.completeJob(next.id, result, next.attempt);
+  assert.deepEqual(store.analysesForVideo('v').map(a => a.version), [2, 1]);
+  assert.ok(store.eventsSince(0).length >= 5);
+});
+
+test('模型Key加密落盘、不回填和空值保留，显式清除后移除', async t => {
+  const store = await fixture(t);
+  const secret = 'only-in-test-secret-123';
+  saveModelConfig(store, { baseUrl: 'https://example.com/v1', model: 'vision-test', apiKey: secret });
+  assert.equal(getModelConfig(store).apiKey, secret);
+  assert.equal(publicModelConfig(store).hasKey, true);
+  assert.ok(!JSON.stringify(publicModelConfig(store)).includes(secret));
+  assert.ok(!JSON.stringify(store.getSetting('model')).includes(secret));
+  saveModelConfig(store, { apiKey: '' }); assert.equal(getModelConfig(store).apiKey, secret);
+  saveModelConfig(store, { clearKey: true }); assert.equal(publicModelConfig(store).hasKey, false);
+});
+test('工作台移除可恢复且后续同步不会把已移除视频重新推回，分析历史保留', async t => {
+  const store = await fixture(t); const at = Date.now(); store.upsertEntity('video', 'v', sample('v', at));
+  store.createAnalysis(['v']); const job = store.claimNextJob(); store.completeJob(job.id, result, job.attempt);
+  store.hideVideos(['v']);
+  assert.equal(store.listVideos().total, 0); assert.equal(store.listVideos({ status: 'hidden' }).total, 1);
+  assert.throws(() => store.createAnalysis(['v']), /恢复/);
+  store.sync('source-A', [{ kind: 'video', id: 'v', revision: 1, data: sample('v', at + 100, 55) }]);
+  assert.equal(store.listVideos().total, 0);
+  store.hideVideos(['v'], true);
+  assert.equal(store.listVideos().total, 1); assert.equal(store.getVideo('v').likes, 55);
+  assert.equal(store.analysesForVideo('v').length, 1);
+});
+
+test('彻底删除视频级联清理分析产物并物理清理磁盘媒体文件夹', async t => {
+  const store = await fixture(t);
+  const at = Date.now();
+  store.upsertEntity('video', 'v-del', sample('v-del', at));
+  store.createAnalysis(['v-del']);
+  const job = store.claimNextJob();
+  store.completeJob(job.id, result, job.attempt);
+
+  const { mkdirSync, writeFileSync, existsSync } = await import('node:fs');
+  const mediaDir = path.join(store.dataDir, 'media', 'v-del');
+  mkdirSync(mediaDir, { recursive: true });
+  writeFileSync(path.join(mediaDir, 'source.mp4'), 'fake-video');
+  assert.equal(existsSync(mediaDir), true);
+
+  const res = store.deleteVideos(['v-del']);
+  assert.equal(res.ok, true);
+  assert.equal(res.count, 1);
+  assert.equal(store.getVideo('v-del'), null);
+  assert.equal(store.analysesForVideo('v-del').length, 0);
+  assert.equal(existsSync(mediaDir), false, '媒体目录应被物理删除释放磁盘空间');
+});
+
+test('HTTP同步配对、来源限制、真实上传校验、媒体Range和持久事件重放', { timeout: 45000 }, async t => {
+  const store = await fixture(t);
+  const app = createWorkbenchServer({ store, port: 4192, startWorker: false });
+  app.server.listen(4192, '127.0.0.1'); await once(app.server, 'listening');
+  t.after(() => app.close());
+  const url = 'http://127.0.0.1:4192';
+  const post = (route, body, headers = {}) => fetch(url + route, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
+  const token = getPairingToken(store);
+  const record = { sourceId: 'http-source', changes: [{ kind: 'video', id: 'v-http', revision: 1, data: sample('v-http', Date.now()) }] };
+  assert.equal((await post('/api/sync', record)).status, 401);
+  assert.equal((await post('/api/sync', record, { Authorization: `Bearer ${token}` })).status, 200);
+  assert.equal((await post('/api/sync', record, { Authorization: `Bearer ${token}`, Origin: 'https://evil.example' })).status, 403);
+  assert.equal((await fetch(url + '/api/settings/connection', { headers: { Origin: 'https://evil.example' } })).status, 403);
+  const invalid = await fetch(url + '/api/videos/upload', { method: 'POST', headers: { 'Content-Type': 'video/mp4', 'X-File-Name': 'broken.mp4' }, body: 'this is not a video' });
+  assert.equal(invalid.status, 400);
+  const uploaded = await fetch(url + '/api/videos/upload', { method: 'POST', headers: { 'Content-Type': 'video/mp4', 'X-File-Name': 'real.mp4' }, body: await readFile(path.join(projectRoot, 'tests/fixtures/media/sample.mp4')) });
+  assert.equal(uploaded.status, 201); const video = (await uploaded.json()).video;
+  assert.ok(video.durationMs > 2900 && video.coverUrl.startsWith('/media/'));
+  const range = await fetch(url + '/media/' + video.localMediaPath, { headers: { Range: 'bytes=0-63' } });
+  assert.equal(range.status, 206); assert.equal((await range.arrayBuffer()).byteLength, 64);
+  const before = store.latestEventId(); store.addEvent('verification.marker', { value: 1 });
+  const abort = new AbortController();
+  const events = await fetch(url + '/api/events', { headers: { 'Last-Event-ID': String(before) }, signal: abort.signal });
+  const reader = events.body.getReader(); let content = ''; const start = Date.now();
+  while (!content.includes('verification.marker') && Date.now() - start < 4000) { const data = await reader.read(); if (data.done) break; content += new TextDecoder().decode(data.value); }
+  abort.abort(); assert.match(content, /verification.marker/);
+  assert.ok(!JSON.stringify(store.dashboard()).includes(token));
+});

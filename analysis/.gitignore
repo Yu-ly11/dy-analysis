@@ -1,0 +1,9 @@
+node_modules/
+dist/
+data/
+.env
+*.log
+test-output/
+tests/out/
+python/.venv/
+python/__pycache__/

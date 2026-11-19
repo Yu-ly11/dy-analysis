@@ -1,0 +1,12 @@
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { projectRoot, runtimePaths } from '../server/media.ts';
+const venv = path.join(projectRoot, 'python/.venv');
+if (existsSync(path.join(projectRoot, '.env'))) process.loadEnvFile(path.join(projectRoot, '.env'));
+const python = path.join(venv, process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+const run = (command, args, env = process.env) => new Promise((resolve, reject) => { const child = spawn(command, args, { stdio: 'inherit', windowsHide: true, env }); child.on('error', reject); child.on('exit', code => code === 0 ? resolve() : reject(new Error(`安装步骤失败，退出码 ${code}`))); });
+if (!existsSync(python)) await run(runtimePaths().python, ['-m', 'venv', venv]);
+await run(python, ['-m', 'pip', 'install', '-r', path.join(projectRoot, 'python/requirements.txt')]);
+await run(python, ['-c', 'from huggingface_hub import snapshot_download; snapshot_download("Systran/faster-whisper-small", allow_patterns=["*.json","model.bin","vocabulary.*","tokenizer.json"])'], { ...process.env, HF_HUB_OFFLINE: '0', HF_HUB_DISABLE_TELEMETRY: '1' });
+console.log('本地语音环境准备完成。运行 npm run doctor 查看状态。');

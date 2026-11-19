@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>DY采集助手</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; width: 420px; font: 13px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    color: #1f2328; background: #fff;
+  }
+  header {
+    padding: 12px 16px; background: linear-gradient(135deg,#fe2c55,#ff6b81);
+    color: #fff; display: flex; justify-content: space-between; align-items: center;
+  }
+  header h1 { margin: 0; font-size: 15px; font-weight: 600; }
+  header small { opacity: .88; font-size: 11px; }
+  .stats { display: flex; gap: 8px; padding: 12px 16px; background: #fafafa; border-bottom: 1px solid #eee; }
+  .stat { flex: 1; text-align: center; background: #fff; border: 1px solid #eee; border-radius: 8px; padding: 8px 4px; }
+  .stat b { display: block; font-size: 18px; color: #fe2c55; }
+  .stat span { font-size: 11px; color: #888; }
+  .tabs { display: flex; border-bottom: 1px solid #eee; }
+  .tab {
+    flex: 1; text-align: center; padding: 10px 0; cursor: pointer; font-size: 13px;
+    color: #666; border-bottom: 2px solid transparent; user-select: none;
+  }
+  .tab.active { color: #fe2c55; border-bottom-color: #fe2c55; font-weight: 600; }
+  .pane { display: none; padding: 14px 16px; }
+  .pane.active { display: block; }
+  label.field { display: block; margin-bottom: 10px; }
+  label.field > span { display: block; font-size: 12px; color: #666; margin-bottom: 4px; }
+  textarea {
+    width: 100%; height: 88px; padding: 8px; border: 1px solid #ddd; border-radius: 6px;
+    font: 12px/1.5 Consolas, monospace; resize: vertical; outline: none;
+  }
+  textarea:focus, input:focus, select:focus { border-color: #fe2c55; }
+  select, input[type=number] {
+    width: 100%; padding: 6px 8px; border: 1px solid #ddd; border-radius: 6px;
+    font-size: 12px; outline: none; background: #fff;
+  }
+  .row { display: flex; gap: 8px; }
+  .row > * { flex: 1; }
+  button {
+    border: none; border-radius: 6px; padding: 9px 14px; font-size: 13px; cursor: pointer;
+    background: #f1f3f5; color: #333; transition: .15s;
+  }
+  button:hover { background: #e6e9ec; }
+  button.primary { background: #fe2c55; color: #fff; }
+  button.primary:hover { background: #e0244a; }
+  button.primary:disabled { background: #f0a8b8; cursor: not-allowed; }
+  button.full { width: 100%; margin-top: 8px; }
+
+  .seg { display: flex; background: #f1f3f5; border-radius: 8px; padding: 3px; }
+  .seg-btn {
+    flex: 1; padding: 7px 0; font-size: 12px; background: transparent;
+    border-radius: 6px; color: #555; transition: .15s;
+  }
+  .seg-btn.active { background: #fff; color: #fe2c55; font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.1); }
+
+  .hint { font-size: 11px; color: #999; margin: 6px 0 0; line-height: 1.55; }
+  .progress { margin-top: 10px; display: none; }
+  .progress.show { display: block; }
+  .bar { height: 6px; background: #eee; border-radius: 3px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg,#fe2c55,#ff6b81); transition: .3s; }
+  .log { max-height: 110px; overflow: auto; font: 11px/1.5 Consolas, monospace; color: #666; margin-top: 6px; }
+  .log div { padding: 1px 0; }
+  .ok { color: #14a44d; }
+  .err { color: #dc3545; }
+  .footer { padding: 10px 16px; border-top: 1px solid #eee; display: flex; gap: 8px; background: #fafafa; }
+  .footer button { flex: 1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>DY采集助手</h1>
+  <small>本地版 · 无云端</small>
+</header>
+
+<div class="stats">
+  <div class="stat"><b id="cVideo">0</b><span>视频</span></div>
+  <div class="stat"><b id="cAuthor">0</b><span>达人</span></div>
+  <div class="stat"><b id="cComment">0</b><span>评论</span></div>
+</div>
+
+<div class="tabs">
+  <div class="tab active" data-pane="collect">采集</div>
+  <div class="tab" data-pane="export">导出</div>
+  <div class="tab" data-pane="setting">设置</div>
+</div>
+
+<!-- ============ 采集 ============ -->
+<div class="pane active" id="pane-collect">
+
+  <label class="field">
+    <span>采集类型</span>
+    <select id="collectType">
+      <option value="video">视频</option>
+      <option value="author">达人</option>
+      <option value="comment">评论</option>
+    </select>
+  </label>
+
+  <div class="field">
+    <span>采集方式</span>
+    <div class="seg" id="modeSeg">
+      <button class="seg-btn active" data-mode="keyword">关键词搜索</button>
+      <button class="seg-btn" data-mode="urls">指定链接</button>
+    </div>
+  </div>
+
+  <!-- 关键词模式 -->
+  <div id="modeKeyword">
+    <label class="field">
+      <span>关键词（一行一个，可填多个）</span>
+      <textarea id="kwInput" placeholder="美妆&#10;护肤&#10;养生茶"></textarea>
+    </label>
+    <div class="row">
+      <label class="field">
+        <span>每词采集条数</span>
+        <input type="number" id="kwCount" value="50" min="1" max="500">
+      </label>
+      <label class="field">
+        <span>排序</span>
+        <select id="kwSort">
+          <option value="0">综合</option>
+          <option value="1">最多点赞</option>
+          <option value="2">最新发布</option>
+        </select>
+      </label>
+    </div>
+    <label class="field">
+      <span>发布时间</span>
+      <select id="kwTime">
+        <option value="0">不限</option>
+        <option value="1">一天内</option>
+        <option value="7">一周内</option>
+        <option value="180">半年内</option>
+      </select>
+    </label>
+  </div>
+
+  <!-- 链接模式 -->
+  <div id="modeUrls" style="display:none">
+    <label class="field">
+      <span>链接列表（一行一个）</span>
+      <textarea id="urlInput" placeholder="https://www.douyin.com/video/7601431444472461307&#10;https://www.douyin.com/video/7553244871261130025"></textarea>
+    </label>
+    <label class="field">
+      <span>最多采集条数（0 = 全部）</span>
+      <input type="number" id="urlCount" value="0" min="0" max="1000">
+    </label>
+  </div>
+
+  <button class="primary full" id="btnCollect">开始采集</button>
+
+  <div class="progress" id="progress">
+    <div class="bar"><i id="barInner"></i></div>
+    <div class="log" id="log"></div>
+  </div>
+
+  <p class="hint" id="modeHint">
+    · 关键词模式：自动打开搜索页，边滚边采，达到设定条数即停。<br>
+    · 页面自身发请求，本扩展只旁路截获，<b>不构造任何签名请求</b>。
+  </p>
+</div>
+
+<!-- ============ 导出 ============ -->
+<div class="pane" id="pane-export">
+  <label class="field">
+    <span>导出类型</span>
+    <select id="exportType">
+      <option value="video">采集视频（17 列）</option>
+      <option value="author">采集达人（12 列）</option>
+      <option value="comment">采集评论（11 列）</option>
+    </select>
+  </label>
+
+  <label class="field">
+    <span>列选择</span>
+    <div id="colBox" style="max-height:120px;overflow:auto;border:1px solid #eee;border-radius:6px;padding:8px;background:#fafafa;"></div>
+  </label>
+
+  <div class="row">
+    <button id="btnXlsx">导出 Excel</button>
+    <button id="btnCsv">导出 CSV</button>
+  </div>
+  <button id="btnCopy" class="full">复制到剪贴板（可直接粘 Excel）</button>
+
+  <p class="hint">表头与「靓号」原版保持一致。</p>
+</div>
+
+<!-- ============ 设置 ============ -->
+<div class="pane" id="pane-setting">
+  <div class="row">
+    <label class="field">
+      <span>最小间隔 (ms)</span>
+      <input type="number" id="minDelay" value="2500" step="500" min="1000">
+    </label>
+    <label class="field">
+      <span>最大间隔 (ms)</span>
+      <input type="number" id="maxDelay" value="6000" step="500" min="1000">
+    </label>
+  </div>
+  <div class="row">
+    <label class="field">
+      <span>单页超时 (ms)</span>
+      <input type="number" id="pageTimeout" value="20000" step="1000" min="5000">
+    </label>
+    <label class="field">
+      <span>滚动次数</span>
+      <input type="number" id="scrollTimes" value="3" step="1" min="0" max="20">
+    </label>
+  </div>
+
+  <label class="field">
+    <span>采集时打开方式</span>
+    <select id="openInForeground">
+      <option value="0">后台标签页（安静，推荐）</option>
+      <option value="1">前台标签页（会闪屏，但某些情况更可靠）</option>
+    </select>
+  </label>
+
+  <button class="primary full" id="btnSaveSetting">保存设置</button>
+
+  <div class="row" style="margin-top:14px">
+    <button id="btnClearVideo">清空视频</button>
+    <button id="btnClearAll">清空全部</button>
+  </div>
+
+  <div class="row" style="margin-top:8px">
+    <button id="btnShowSeen">查看接口日志</button>
+    <button id="btnCopySeen">复制日志</button>
+  </div>
+  <div id="seenBox" style="display:none; margin-top:8px; max-height:150px; overflow:auto; font:11px/1.6 Consolas,monospace; background:#fafafa; border:1px solid #eee; border-radius:6px; padding:8px; color:#555;"></div>
+
+  <p class="hint">
+    数据全部存储在本机扩展存储中，不上传任何服务器。清空后不可恢复。<br>
+    采集不到数据时，点「查看接口日志」，把内容发我就能定位问题。
+  </p>
+</div>
+
+<div class="footer">
+  <button id="btnPanel">数据面板</button>
+  <button id="btnOpenDy">打开抖音</button>
+  <button id="btnRefresh">刷新统计</button>
+</div>
+
+<script src="../lib/zip.js"></script>
+<script src="../lib/xlsx.js"></script>
+<script src="../lib/mapper.js"></script>
+<script src="popup.js"></script>
+</body>
+</html>

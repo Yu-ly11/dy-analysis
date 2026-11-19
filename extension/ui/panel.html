@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>DY 采集助手</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --pink: #fe2c55;
+    --border: #e8eaed;
+    --muted: #8a8f99;
+  }
+  body {
+    font: 13px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    color: #1f2328; background: #f7f8fa; height: 100vh; display: flex; flex-direction: column;
+    overflow: hidden;
+  }
+
+  /* ---------- 顶栏 ---------- */
+  .topbar {
+    background: #fff; border-bottom: 1px solid var(--border); padding: 9px 12px;
+    display: flex; align-items: center; gap: 8px; flex-shrink: 0;
+  }
+  .topbar h1 { font-size: 14px; font-weight: 600; color: var(--pink); }
+  .topbar .stats { margin-left: auto; font-size: 11px; color: var(--muted); display: flex; gap: 8px; }
+  .topbar .stats b { color: #333; }
+
+  /* ---------- 主标签 ---------- */
+  .mainbar { display: flex; background: #fff; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+  .mainbar button {
+    flex: 1; padding: 9px 0; background: none; border: none; font-size: 13px;
+    color: #666; cursor: pointer; border-bottom: 2px solid transparent; font-family: inherit;
+  }
+  .mainbar button.active { color: var(--pink); border-bottom-color: var(--pink); font-weight: 600; }
+
+  .page { flex: 1; overflow-y: auto; display: none; flex-direction: column; min-height: 0; }
+  .page.active { display: flex; }
+  .page::-webkit-scrollbar { width: 8px; }
+  .page::-webkit-scrollbar-thumb { background: #d0d3d9; border-radius: 4px; }
+
+  /* ---------- 采集页 ---------- */
+  .form { padding: 12px; }
+  .field { margin-bottom: 11px; }
+  .field label { display: block; font-size: 12px; color: #555; margin-bottom: 4px; }
+  .field label .hint { color: #aaa; font-weight: normal; }
+  .field input[type=text], .field textarea, .field select, .field input[type=number] {
+    width: 100%; padding: 7px 9px; border: 1px solid #dcdfe6; border-radius: 6px;
+    font-size: 12px; outline: none; font-family: inherit; background: #fff; color: #333;
+  }
+  .field textarea { resize: vertical; min-height: 64px; }
+  .field input:focus, .field textarea:focus, .field select:focus { border-color: var(--pink); }
+  .row2 { display: flex; gap: 8px; }
+  .row2 > .field { flex: 1; }
+
+  .seg { display: flex; background: #f2f3f5; border-radius: 7px; padding: 3px; margin-bottom: 12px; }
+  .seg button {
+    flex: 1; padding: 7px 0; border: none; background: none; border-radius: 5px;
+    font-size: 12px; color: #666; cursor: pointer; font-family: inherit; transition: .15s;
+  }
+  .seg button.active { background: #fff; color: var(--pink); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+
+  .btn-primary {
+    width: 100%; padding: 10px; background: var(--pink); color: #fff; border: none;
+    border-radius: 7px; font-size: 13px; font-weight: 500; cursor: pointer; font-family: inherit;
+  }
+  .btn-primary:hover { background: #e02248; }
+  .btn-primary:disabled { background: #f0a8b6; cursor: not-allowed; }
+  .btn-ghost {
+    width: 100%; padding: 9px; background: #fff; color: #444; border: 1px solid #dcdfe6;
+    border-radius: 7px; font-size: 12px; cursor: pointer; font-family: inherit;
+  }
+  .btn-ghost:hover { border-color: var(--pink); color: var(--pink); }
+
+  .prog-wrap { margin-top: 12px; display: none; }
+  .prog-wrap.show { display: block; }
+  .prog-bar { height: 5px; background: #eef0f3; border-radius: 3px; overflow: hidden; }
+  .prog-bar i { display: block; height: 100%; width: 0; background: var(--pink); transition: width .3s; }
+  .prog-text { font-size: 11px; color: #666; margin-top: 6px; line-height: 1.8; }
+  .prog-text b { color: var(--pink); }
+
+  /* ---------- 数据页 ---------- */
+  .typebar { display: flex; background: #fff; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+  .typebar button {
+    flex: 1; padding: 8px 0; background: none; border: none; font-size: 12px;
+    color: #666; cursor: pointer; border-bottom: 2px solid transparent; font-family: inherit;
+  }
+  .typebar button.active { color: var(--pink); border-bottom-color: var(--pink); font-weight: 600; }
+
+  .toolbar {
+    padding: 8px 10px; background: #fff; border-bottom: 1px solid #f0f1f3;
+    display: flex; gap: 5px; flex-shrink: 0; flex-wrap: wrap;
+  }
+  .toolbar input, .toolbar select {
+    padding: 5px 7px; border: 1px solid #dcdfe6; border-radius: 6px; font-size: 11px;
+    outline: none; font-family: inherit; background: #fff; color: #333;
+  }
+  .toolbar input:focus, .toolbar select:focus { border-color: var(--pink); }
+  .toolbar input.search { flex: 1; min-width: 80px; }
+
+  .list { flex: 1; overflow-y: auto; padding: 8px; }
+
+  /* ---------- 评论分组 ---------- */
+  .cmtnav {
+    padding: 7px 10px; background: #fff; border-bottom: 1px solid var(--border);
+    display: none; align-items: center; gap: 8px; flex-shrink: 0;
+  }
+  .cmtnav button {
+    padding: 4px 9px; font-size: 11px; border-radius: 5px; cursor: pointer;
+    border: 1px solid #e0e3e8; background: #fff; color: #333; font-family: inherit;
+  }
+  .cmtnav button:hover { border-color: var(--pink); color: var(--pink); }
+  .cmtnav #cmtTitle {
+    font-size: 12px; color: #333; font-weight: 600; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0;
+  }
+  .cmtnav #cmtHint { font-size: 11px; color: var(--muted); white-space: nowrap; }
+
+  .thumb {
+    width: 58px; height: 58px; border-radius: 6px; object-fit: cover;
+    flex-shrink: 0; background: #f2f3f5;
+  }
+  .thumb-ph {
+    display: flex; align-items: center; justify-content: center;
+    font-size: 20px; color: #b9bec6;
+  }
+  .cmtgrp .title { -webkit-line-clamp: 2; }
+  .cmt-reply { margin-left: 18px; border-left: 3px solid #eef0f3; }
+  .cmt-reply::before {
+    content: '↳ 回复'; position: absolute; left: -14px; top: 10px;
+    font-size: 10px; color: #b9bec6;
+  }
+  .tag.rep { background: #f2f3f5; color: #777; }
+
+  .card {
+    background: #fff; border: 1px solid #eaecf0; border-radius: 8px;
+    padding: 9px; margin-bottom: 7px; transition: .15s; position: relative;
+  }
+  .card:hover { border-color: #ffc2cf; box-shadow: 0 2px 8px rgba(254,44,85,.07); }
+  .card.sel { border-color: var(--pink); background: #fff8fa; }
+  .card.st-pass { border-left: 3px solid #14a44d; }
+  .card.st-reject { border-left: 3px solid #dc3545; opacity: .62; }
+  .card.st-pending { border-left: 3px solid #f0a020; }
+
+  .card-head { display: flex; gap: 7px; align-items: flex-start; }
+  .card-head input[type=checkbox] { margin-top: 3px; flex-shrink: 0; cursor: pointer; }
+  .card-body { flex: 1; min-width: 0; }
+
+  .title {
+    font-weight: 500; font-size: 12.5px; color: #1f2328; line-height: 1.45;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; word-break: break-all; margin-bottom: 3px;
+  }
+  .meta { font-size: 11px; color: var(--muted); display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+  .meta b { color: #333; font-weight: 600; }
+  .meta .na { color: #c4c8cf; }
+  .warn { font-size: 10px; color: #d97706; background: #fff7ed; padding: 0 4px; border-radius: 3px; }
+
+  .acts { display: flex; gap: 5px; margin-top: 7px; flex-wrap: wrap; }
+  .acts button {
+    padding: 3px 8px; font-size: 11px; border-radius: 5px; cursor: pointer;
+    border: 1px solid #e0e3e8; background: #fff; color: #555; font-family: inherit; transition: .15s;
+  }
+  .acts button:hover { border-color: var(--pink); color: var(--pink); }
+  .acts button.on { background: var(--pink); border-color: var(--pink); color: #fff; }
+  .acts button.pass.on { background: #14a44d; border-color: #14a44d; }
+  .acts button.reject.on { background: #dc3545; border-color: #dc3545; }
+
+  .tag { display: inline-block; padding: 1px 5px; border-radius: 3px; font-size: 10px;
+    background: #fff0f3; color: var(--pink); margin-right: 3px; }
+  .tag.grp { background: #eef4ff; color: #2b6cd4; }
+  .tag.batch { background: #f3f0ff; color: #7c3aed; }
+
+  .bulkbar {
+    background: #fff; border-top: 1px solid var(--border); padding: 7px 10px;
+    display: none; gap: 5px; align-items: center; flex-shrink: 0; flex-wrap: wrap;
+  }
+  .bulkbar.show { display: flex; }
+  .bulkbar .selinfo { font-size: 11px; color: #555; margin-right: auto; }
+  .bulkbar button {
+    padding: 4px 9px; font-size: 11px; border-radius: 5px; cursor: pointer;
+    border: 1px solid #e0e3e8; background: #fff; color: #333; font-family: inherit;
+  }
+  .bulkbar button:hover { border-color: var(--pink); color: var(--pink); }
+  .bulkbar button:disabled { opacity: .4; cursor: not-allowed; }
+
+  .pager {
+    padding: 7px 10px; background: #fff; border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+    font-size: 12px; color: #666; flex-shrink: 0;
+  }
+  .pager button {
+    padding: 4px 9px; border: 1px solid #e0e3e8; background: #fff; border-radius: 5px;
+    cursor: pointer; font-size: 11px; font-family: inherit;
+  }
+  .pager button:disabled { opacity: .4; cursor: not-allowed; }
+
+  /* ---------- 导出页 ---------- */
+  .colbox {
+    border: 1px solid #eef0f3; border-radius: 6px; padding: 8px; max-height: 150px;
+    overflow-y: auto; background: #fafbfc;
+  }
+  .colbox label {
+    display: flex; align-items: center; gap: 5px; font-size: 11.5px;
+    padding: 2px 0; cursor: pointer; color: #444;
+  }
+  .colbox input { cursor: pointer; }
+
+  .note {
+    font-size: 11px; color: #8a8f99; background: #f7f8fa; border-radius: 6px;
+    padding: 8px 10px; line-height: 1.7; margin-top: 10px;
+  }
+  .note b { color: #555; }
+
+  .empty { text-align: center; color: #9aa0a6; padding: 50px 20px; font-size: 12.5px; line-height: 2; }
+  .empty b { color: var(--pink); }
+
+  .toast {
+    position: fixed; left: 50%; bottom: 60px; transform: translateX(-50%);
+    background: rgba(30,32,38,.92); color: #fff; padding: 8px 16px; border-radius: 7px;
+    font-size: 12px; z-index: 999; opacity: 0; pointer-events: none; transition: opacity .25s;
+    max-width: 88%; text-align: center;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <h1>DY 采集助手</h1>
+  <div class="stats">
+    <span>视频 <b id="cntV">0</b></span>
+    <span>达人 <b id="cntA">0</b></span>
+    <span>评论 <b id="cntC">0</b></span>
+  </div>
+</div>
+
+<div class="mainbar">
+  <button class="active" data-page="collect">采集</button>
+  <button data-page="data">数据</button>
+  <button data-page="export">导出</button>
+  <button data-page="settings">设置</button>
+</div>
+
+<!-- ==================== 采集页 ==================== -->
+<div class="page active" id="page-collect">
+  <div class="form">
+    <div class="seg" id="modeSeg">
+      <button class="active" data-mode="keyword">关键词搜索</button>
+      <button data-mode="url">指定链接</button>
+    </div>
+
+    <!-- 关键词模式 -->
+    <div id="kwMode">
+      <div class="field">
+        <label>关键词 <span class="hint">（一行一个，可填多个）</span></label>
+        <textarea id="keywords" placeholder="美妆&#10;护肤&#10;养生茶"></textarea>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label>采集类型</label>
+          <select id="kind">
+            <option value="video">视频</option>
+            <option value="author">达人</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>每词采集条数</label>
+          <input type="number" id="targetCount" value="50" min="1" max="500">
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label>排序</label>
+          <select id="sortType">
+            <option value="0">综合</option>
+            <option value="1">最多赞</option>
+            <option value="2">最新</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>发布时间</label>
+          <select id="publishTime">
+            <option value="0">不限</option>
+            <option value="1">一天内</option>
+            <option value="7">一周内</option>
+            <option value="180">半年内</option>
+          </select>
+        </div>
+      </div>
+      <button class="btn-primary" id="btnStartKw">开始采集</button>
+    </div>
+
+    <!-- 链接模式 -->
+    <div id="urlMode" style="display:none">
+      <div class="field">
+        <label>链接 <span class="hint">（一行一个）</span></label>
+        <textarea id="urls" placeholder="https://www.douyin.com/video/7601431444472461307&#10;https://www.douyin.com/user/MS4wLjABAAAA..."></textarea>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label>链接类型</label>
+          <select id="urlKind">
+            <option value="video">视频</option>
+            <option value="author">达人</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>识别结果</label>
+          <input type="text" id="urlParsed" readonly value="0 条" style="color:#888">
+        </div>
+      </div>
+      <button class="btn-primary" id="btnStartUrl">开始采集</button>
+    </div>
+
+    <div class="prog-wrap" id="progWrap">
+      <div class="prog-bar"><i id="progBar"></i></div>
+      <div class="prog-text" id="progText"></div>
+    </div>
+
+    <div class="note">
+      <b>采集原理</b>：打开真实页面，让页面自己请求，扩展旁路截获。
+      不会额外发请求，所以风控无感。需要保持抖音已登录。
+    </div>
+  </div>
+</div>
+
+<!-- ==================== 数据页 ==================== -->
+<div class="page" id="page-data">
+  <div class="typebar">
+    <button class="active" data-type="video">视频</button>
+    <button data-type="author">达人</button>
+    <button data-type="comment">评论</button>
+    <button data-type="fav">素材库</button>
+  </div>
+
+  <div class="toolbar">
+    <input type="text" class="search" id="q" placeholder="搜索昵称 / 描述 / 抖音号">
+    <select id="sort">
+      <option value="new">最新采集</option>
+      <option value="digg">点赞最多</option>
+      <option value="fans">粉丝最多</option>
+      <option value="time">发布时间</option>
+    </select>
+    <select id="scope">
+      <option value="all">全部数据</option>
+      <option value="last">仅本次采集</option>
+    </select>
+    <select id="kw"><option value="">全部关键词</option></select>
+    <select id="group" style="display:none"><option value="">全部分组</option></select>
+    <select id="status" style="display:none">
+      <option value="">全部状态</option>
+      <option value="pass">已通过</option>
+      <option value="reject">已拒绝</option>
+      <option value="pending">待审</option>
+    </select>
+    <button class="bulkbar-btn" id="btnNewGroup" style="display:none;padding:5px 7px;font-size:11px;border:1px solid #dcdfe6;border-radius:6px;background:#fff;cursor:pointer;font-family:inherit">+ 分组</button>
+  </div>
+
+  <div class="cmtnav" id="cmtNav">
+    <button id="cmtBack">← 返回视频列表</button>
+    <span id="cmtTitle"></span>
+    <span id="cmtHint"></span>
+    <button id="btnExportOne">导出本视频评论</button>
+  </div>
+
+  <div class="list" id="list"></div>
+
+  <div class="bulkbar" id="bulkbar">
+    <span class="selinfo" id="selinfo">已选 0</span>
+    <button id="btnSelAll">全选本页</button>
+    <button id="btnFavSel">收藏</button>
+    <button id="btnPass">通过</button>
+    <button id="btnReject">拒绝</button>
+    <button id="btnEnrich">补全数据</button>
+    <button id="btnUpdate">重采</button>
+    <button id="btnShot">截图</button>
+    <button id="btnDlMedia">下载视频</button>
+    <button id="btnDlAll">下载全部素材</button>
+    <button id="btnComment">导出评论</button>
+    <span style="font-size:11px;color:#888">每条</span>
+    <input type="number" id="cmtLimit" value="100" min="1" max="2000"
+           title="每条视频导出多少条评论" style="width:58px">
+    <span style="font-size:11px;color:#888">条</span>
+    <button id="btnCopySel">复制链接</button>
+    <button id="btnDelSel">删除</button>
+  </div>
+
+  <div class="bulkbar" id="progbar2">
+    <span class="selinfo" id="proginfo"></span>
+    <button id="btnShotZip" style="display:none">下载截图 ZIP</button>
+  </div>
+
+  <div class="pager">
+    <button id="prev">上一页</button>
+    <span id="pageinfo">1 / 1</span>
+    <button id="next">下一页</button>
+  </div>
+</div>
+
+<!-- ==================== 导出页 ==================== -->
+<div class="page" id="page-export">
+  <div class="form">
+    <div class="row2">
+      <div class="field">
+        <label>数据类型</label>
+        <select id="expType">
+          <option value="video">视频</option>
+          <option value="author">达人</option>
+          <option value="comment">评论</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>格式</label>
+        <select id="expFormat">
+          <option value="xlsx">Excel (.xlsx)</option>
+          <option value="csv">CSV (.csv)</option>
+          <option value="json">JSON (.json)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="field">
+      <label>导出范围 <span class="hint">（默认只导本次采集）</span></label>
+      <select id="expScope">
+        <option value="last">本次采集</option>
+        <option value="all">全部历史数据</option>
+        <option value="custom">指定批次…</option>
+      </select>
+    </div>
+
+    <div class="field" id="batchPickWrap" style="display:none">
+      <label>选择批次</label>
+      <select id="expBatch"><option value="">（无批次）</option></select>
+    </div>
+
+    <div class="field">
+      <label>导出列 <span class="hint" id="colCount"></span></label>
+      <div class="colbox" id="colbox"></div>
+    </div>
+
+    <div class="field">
+      <label>当前范围条数：<b id="expCount" style="color:#fe2c55">0</b></label>
+    </div>
+
+    <button class="btn-primary" id="btnExport">导出文件</button>
+    <div style="height:8px"></div>
+    <button class="btn-ghost" id="btnCopyTsv">复制到剪贴板（可直接粘进 Excel）</button>
+    <div style="height:8px"></div>
+    <button class="btn-ghost" id="btnExportShots">下载截图 ZIP</button>
+
+    <div class="note">
+      <b>说明</b>：原版采集完只能导全量，这里加了「本次采集」，
+      点完采集直接导出就是刚才那批，不会把历史数据带出来。
+    </div>
+  </div>
+</div>
+
+<!-- ==================== 设置页 ==================== -->
+<div class="page" id="page-settings">
+  <div class="form">
+    <h3 style="margin:0 0 12px;font-size:15px">抖音分析助手</h3>
+    <div class="field">
+      <label for="workbenchEnabled">自动同步采集数据</label>
+      <select id="workbenchEnabled"><option value="false">关闭（默认）</option><option value="true">开启，首次同步全部历史记录</option></select>
+    </div>
+    <div class="field">
+      <label for="workbenchUrl">本机工作台地址</label>
+      <input id="workbenchUrl" type="url" value="http://127.0.0.1:4173" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="field">
+      <label for="workbenchToken">配对码 <span class="hint">从工作台的“设置 → 插件连接”复制</span></label>
+      <input id="workbenchToken" type="password" placeholder="粘贴工作台配对码" autocomplete="off" spellcheck="false">
+    </div>
+    <button class="btn-primary" id="btnWorkbenchConnect">一键连接本机工作台</button>
+    <button class="btn-ghost" id="btnWorkbenchSave">保存手动连接设置</button>
+    <div style="height:8px"></div>
+    <div class="row2"><button class="btn-ghost" id="btnWorkbenchTest">测试连接</button><button class="btn-ghost" id="btnWorkbenchSync">立即同步</button></div>
+    <div class="note" id="workbenchStatus" role="status" aria-live="polite">尚未启用同步。原有采集功能可继续使用。</div>
+    <div class="note">先启动本机工作台，再保存连接。仅发送已整理的视频、达人、评论与批次记录，不发送抖音 Cookie。视频文件仍在工作台选择分析时按需获取。关闭同步不会删除任何已同步资料。</div>
+    <hr style="border:0;border-top:1px solid #e6e8ed;margin:24px 0">
+    <h3 style="margin:0 0 12px;font-size:15px">采集设置</h3>
+    <div class="row2">
+      <div class="field">
+        <label>最小间隔 (ms)</label>
+        <input type="number" id="minDelay" value="2500" min="500" step="500">
+      </div>
+      <div class="field">
+        <label>最大间隔 (ms)</label>
+        <input type="number" id="maxDelay" value="6000" min="500" step="500">
+      </div>
+    </div>
+    <div class="row2">
+      <div class="field">
+        <label>单页超时 (ms)</label>
+        <input type="number" id="pageTimeout" value="20000" min="5000" step="1000">
+      </div>
+      <div class="field">
+        <label>补滚次数</label>
+        <input type="number" id="scrollTimes" value="3" min="0" max="20">
+      </div>
+    </div>
+    <div class="field">
+      <label>滚动间隔 (ms)</label>
+      <input type="number" id="scrollDelay" value="1500" min="300" step="200">
+    </div>
+    <div class="field">
+      <label>采集时前台打开标签页</label>
+      <select id="openInForeground">
+        <option value="false">否（后台静默，推荐）</option>
+        <option value="true">是（可看到过程）</option>
+      </select>
+    </div>
+
+    <div class="field">
+      <label>快速模式 <span class="hint">（间隔压到 0.8–1.8 秒）</span></label>
+      <select id="fastMode">
+        <option value="false">关闭（默认，2.5–6 秒，更安全）</option>
+        <option value="true">开启（快，但风控概率上升）</option>
+      </select>
+    </div>
+
+    <div class="field">
+      <label>被动采集 <span class="hint">（自己刷抖音时是否也存下来）</span></label>
+      <select id="passiveCollect">
+        <option value="false">关闭（默认，只有主动采集才入库）</option>
+        <option value="true">开启（刷到的视频自动进库）</option>
+      </select>
+    </div>
+
+    <button class="btn-primary" id="btnSaveSettings">保存设置</button>
+
+    <div style="height:10px"></div>
+    <button class="btn-ghost" id="btnApiTest">测试主动请求通道</button>
+    <div style="height:8px"></div>
+    <button class="btn-ghost" id="btnSeenLog">查看接口日志</button>
+    <div style="height:8px"></div>
+    <button class="btn-ghost" id="btnClearAll" style="color:#dc3545">清空全部数据</button>
+
+    <div class="note">
+      <b>主动请求通道</b>：需要至少有一个抖音标签页开着（随便一页即可）。
+      请求由页面主世界发出，所以 cookie / 签名都天然成立，扩展自己不拼请求。
+      点上面「测试」按钮可以验证这条通道是否通、以及 play_uri 是否拿得到。
+    </div>
+    <div class="note">
+      间隔越短越容易被风控。建议最小不低于 2000ms。
+      批量采集尽量别用主账号登录态。
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="../lib/zip.js"></script>
+<script src="../lib/xlsx.js"></script>
+<script src="../lib/mapper.js"></script>
+<script src="panel.js"></script>
+</body>
+</html>
