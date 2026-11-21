@@ -35,7 +35,22 @@ export interface VideoRecord {
   keyword: string;
   status: "unanalysed" | JobStatus;
   latestAnalysisId: string | null;
+  latestFullAnalysisId?: string | null;
   raw: JsonObject;
+}
+export interface VideoScriptRecord {
+  id: string;
+  videoId: string;
+  title: string;
+  topic: string;
+  sellingPoints: string;
+  tone: string;
+  targetAudience: string;
+  hookTechnique: string;
+  coreAngle: string;
+  estimatedDurationSec: number;
+  scenes: JsonObject[];
+  createdAt: number;
 }
 export interface JobRecord {
   windowSeconds: number;

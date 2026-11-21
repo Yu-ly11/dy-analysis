@@ -18,6 +18,41 @@ function configured(config: ModelConfig) {
   return `${config.baseUrl.replace(/\/+$/, "").replace(/\/chat\/completions$/, "")}/chat/completions`;
 }
 
+function tryRecoverTruncatedJson(clean: string): any {
+  // 尝试补充常见截断缺失的闭合引号与括号
+  const candidates = [
+    clean + '"}',
+    clean + '"}}',
+    clean + '"]}',
+    clean + '}',
+    clean + '}}',
+    clean + '"]}}',
+  ];
+  for (const cand of candidates) {
+    try {
+      return JSON.parse(cand);
+    } catch {}
+  }
+  // 提取 Agent 控制 JSON 中被截断的 message 字段
+  const match = clean.match(/"message"\s*:\s*"((?:[^"\\]|\\.)*)/s);
+  if (match) {
+    let unescaped = match[1];
+    try {
+      unescaped = JSON.parse(`"${unescaped}"`);
+    } catch {
+      unescaped = unescaped.replace(/\\n/g, "\n").replace(/\\"/g, '"');
+    }
+    return {
+      message:
+        unescaped +
+        "\n\n*(注：内容达到模型单次输出上限已被截断，已为您展示已生成部分)*",
+      tool: null,
+      plan: null,
+    };
+  }
+  return null;
+}
+
 export async function completion(
   config: ModelConfig,
   messages: unknown[],
@@ -55,7 +90,7 @@ export async function completion(
         }),
         signal: AbortSignal.any([
           AbortSignal.timeout(
-            Math.max(1000, Math.min(config.timeoutMs || 90000, 300000)),
+            Math.max(1000, Math.min(config.timeoutMs || 150000, 300000)),
           ),
           ...(signal ? [signal] : []),
         ]),
@@ -103,8 +138,7 @@ export async function completion(
     );
   }
   const choice = parsed.choices?.[0];
-  if (choice?.finish_reason === "length")
-    throw new Error("模型输出被长度限制截断，请更换模型或缩短输出后重试。");
+  const isLengthTruncated = choice?.finish_reason === "length";
   const content = choice?.message?.content;
   const text =
     typeof content === "string"
@@ -115,10 +149,13 @@ export async function completion(
             .map((x: any) => x.text)
             .join("\n")
         : "";
-  if (!text)
+  if (!text) {
+    if (isLengthTruncated)
+      throw new Error("模型输出被长度限制截断，请更换模型或缩短输出后重试。");
     throw new Error(
       "模型没有返回分析文本，请确认配置的模型支持图文输入和 Chat Completions。",
     );
+  }
   const clean = text
     .trim()
     .replace(/^```(?:json)?\s*/i, "")
@@ -127,7 +164,14 @@ export async function completion(
   try {
     result = JSON.parse(clean);
   } catch {
-    throw new Error("模型返回的分析不符合 JSON 格式，未保存为成功报告。");
+    const recovered = tryRecoverTruncatedJson(clean);
+    if (recovered) {
+      result = recovered;
+    } else if (isLengthTruncated) {
+      throw new Error("模型输出被长度限制截断，请更换模型或缩短输出后重试。");
+    } else {
+      throw new Error("模型返回的分析不符合 JSON 格式，未保存为成功报告。");
+    }
   }
   return {
     result,

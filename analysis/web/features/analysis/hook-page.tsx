@@ -12,6 +12,7 @@ import { Cover, Empty, ErrorBanner, Loading } from "../../shared/components";
 import { Icon } from "../../shared/icons";
 import type { Analysis, Artifacts, Video } from "../../shared/types";
 import { WindowPicker } from "./window";
+import { RemixScriptModal } from "../scripts/remix-modal";
 
 function MediaEvidence({
   artifacts,
@@ -178,6 +179,7 @@ export function Detail({
   const [windowSeconds, setWindowSeconds] = useState(5);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [showRemix, setShowRemix] = useState(false);
   const report = analysis.data?.report;
   useEffect(() => {
     setSelectedId(initialAnalysisId || "");
@@ -252,6 +254,15 @@ export function Detail({
                 : analysisId
                   ? "重新分析"
                   : "分析开头"}
+          </button>
+          <button
+            className="btn primary"
+            disabled={!v || v.isImage}
+            onClick={() => setShowRemix(true)}
+            title="基于当前视频爆款钩子，仿写分镜脚本"
+          >
+            <Icon name="spark" />
+            仿写分镜
           </button>
         </div>
       </div>
@@ -481,6 +492,9 @@ export function Detail({
             </footer>
           </article>
         </div>
+      )}
+      {showRemix && v && (
+        <RemixScriptModal video={v} onClose={() => setShowRemix(false)} />
       )}
     </>
   );

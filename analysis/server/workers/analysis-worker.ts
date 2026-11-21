@@ -18,22 +18,44 @@ const { execute } = createAnalysisRuntime(
   shutdown.signal,
   () => stopping,
 );
+const CONCURRENCY = Math.max(
+  1,
+  Math.min(Number(process.env.ANALYSIS_CONCURRENCY) || 3, 5),
+);
 async function main() {
+  const runningJobs = new Set<Promise<void>>();
+
   while (!stopping) {
-    let job;
-    try {
-      job = store.claimNextJob(60000);
-    } catch (error) {
-      console.error("任务数据库暂时不可用。");
-      await sleep(1500);
-      continue;
+    while (runningJobs.size < CONCURRENCY && !stopping) {
+      let job;
+      try {
+        job = store.claimNextJob(60000);
+      } catch (error) {
+        console.error("任务数据库暂时不可用。");
+        break;
+      }
+      if (!job) break;
+
+      const task = (async () => {
+        try {
+          await execute(job);
+        } catch (error) {
+          console.error(`任务 ${job.id} 执行发生未捕获异常:`, error);
+        }
+      })();
+
+      runningJobs.add(task);
+      task.finally(() => runningJobs.delete(task));
     }
-    if (job) {
-      await execute(job);
-      continue;
+
+    if (runningJobs.size >= CONCURRENCY) {
+      await Promise.race(runningJobs);
+    } else {
+      await sleep(600);
     }
-    await sleep(600);
   }
+
+  await Promise.allSettled(runningJobs);
   asr.stop();
   store.close();
 }

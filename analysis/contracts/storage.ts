@@ -373,4 +373,21 @@ export interface StoragePort {
   deleteProject(id: string): void;
   deletePromptTemplate(id: string): void;
   deleteRoleBinding(role: string): void;
+  saveVideoScript(input: {
+    videoId: string;
+    title: string;
+    topic: string;
+    sellingPoints?: string;
+    tone?: string;
+    targetAudience?: string;
+    hookTechnique?: string;
+    coreAngle?: string;
+    estimatedDurationSec?: number;
+    scenes: any[];
+  }): any;
+  getVideoScript(id: string): any;
+  scriptsForVideo(videoId: string): any[];
+  deleteVideoScript(id: string): void;
+  deleteBatch(batchId: string): { ok: boolean };
+  deleteJob(jobId: string): { ok: boolean };
 }

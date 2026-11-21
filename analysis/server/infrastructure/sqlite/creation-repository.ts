@@ -226,4 +226,92 @@ export class CreationRepository {
       .all(projectId)
       .map((r: any) => this.getScriptVersion(r.id)!);
   }
+
+  saveVideoScript(input: {
+    videoId: string;
+    title: string;
+    topic: string;
+    sellingPoints?: string;
+    tone?: string;
+    targetAudience?: string;
+    hookTechnique?: string;
+    coreAngle?: string;
+    estimatedDurationSec?: number;
+    scenes: any[];
+  }) {
+    const id = randomUUID();
+    const now = Date.now();
+    this.context.db
+      .prepare(
+        `INSERT INTO video_scripts(
+          id, video_id, title, topic, selling_points, tone,
+          target_audience, hook_technique, core_angle,
+          estimated_duration_sec, scenes, created_at
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.videoId,
+        input.title,
+        input.topic,
+        input.sellingPoints || "",
+        input.tone || "",
+        input.targetAudience || "",
+        input.hookTechnique || "",
+        input.coreAngle || "",
+        input.estimatedDurationSec || 0,
+        JSON.stringify(input.scenes || []),
+        now,
+      );
+    this.context.addEvent("video.script_saved", { id, videoId: input.videoId });
+    return this.getVideoScript(id)!;
+  }
+
+  getVideoScript(id: string) {
+    const row = this.context.db
+      .prepare("SELECT * FROM video_scripts WHERE id=?")
+      .get(id) as any;
+    if (!row) return null;
+    return {
+      id: row.id,
+      videoId: row.video_id,
+      title: row.title,
+      topic: row.topic,
+      sellingPoints: row.selling_points,
+      tone: row.tone,
+      targetAudience: row.target_audience,
+      hookTechnique: row.hook_technique,
+      coreAngle: row.core_angle,
+      estimatedDurationSec: row.estimated_duration_sec,
+      scenes: parse(row.scenes, []),
+      createdAt: row.created_at,
+    };
+  }
+
+  scriptsForVideo(videoId: string) {
+    const rows = this.context.db
+      .prepare(
+        "SELECT * FROM video_scripts WHERE video_id=? ORDER BY created_at DESC",
+      )
+      .all(videoId) as any[];
+    return rows.map((row) => ({
+      id: row.id,
+      videoId: row.video_id,
+      title: row.title,
+      topic: row.topic,
+      sellingPoints: row.selling_points,
+      tone: row.tone,
+      targetAudience: row.target_audience,
+      hookTechnique: row.hook_technique,
+      coreAngle: row.core_angle,
+      estimatedDurationSec: row.estimated_duration_sec,
+      scenes: parse(row.scenes, []),
+      createdAt: row.created_at,
+    }));
+  }
+
+  deleteVideoScript(id: string) {
+    this.context.db.prepare("DELETE FROM video_scripts WHERE id=?").run(id);
+    this.context.addEvent("video.script_deleted", { id });
+  }
 }

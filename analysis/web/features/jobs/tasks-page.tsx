@@ -23,6 +23,7 @@ const stateNames: Record<string, string> = {
   completed: "已完成",
   failed: "失败",
 };
+
 function useNow(running: boolean) {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
@@ -37,10 +38,12 @@ function JobRow({
   job,
   expanded,
   onExpand,
+  showItemDelete = false,
 }: {
   job: Job;
   expanded: boolean;
   onExpand: () => void;
+  showItemDelete?: boolean;
 }) {
   const { refresh, notify } = useWorkbench();
   const [busy, setBusy] = useState(false);
@@ -59,6 +62,7 @@ function JobRow({
   );
   const v = job.video;
   const artifacts = job.artifacts || {};
+
   async function retry() {
     setBusy(true);
     setError("");
@@ -75,6 +79,24 @@ function JobRow({
       setBusy(false);
     }
   }
+
+  async function deleteJobRecord() {
+    if (!window.confirm("确定删除此条任务记录吗？（不会删除视频素材）")) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/api/jobs/${encodeURIComponent(job.id)}`, {
+        method: "DELETE",
+      });
+      refresh();
+      notify("任务记录已删除。");
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const subtitle =
     mode === "hook"
       ? `前${job.windowSeconds ?? 3}秒钩子分析`
@@ -88,6 +110,7 @@ function JobRow({
         ? `full/${encodeURIComponent(job.videoId)}/${encodeURIComponent(job.analysisId!)}`
         : `transcript/${encodeURIComponent(job.videoId)}`;
   const resultLabel = mode === "transcript" ? "查看文案" : "查看结果";
+
   return (
     <>
       <div className="task-row">
@@ -175,38 +198,6 @@ function JobRow({
               任务已保存在本机，等待执行。关闭网页后，本机服务会继续处理。
             </p>
           )}
-          {!!artifacts.frames?.length && (
-            <div className="artifact-row">
-              <div className="artifact-frames">
-                {artifacts.frames.slice(0, 4).map((frame: any) => (
-                  <img
-                    key={frame.id}
-                    src={frame.url}
-                    alt={`${frame.time.toFixed(1)}秒处的关键帧`}
-                  />
-                ))}
-              </div>
-              <div className="artifact-caption">
-                <strong>已提取 {artifacts.frames.length} 张关键帧</strong>
-                {artifacts.transcript?.length ? (
-                  <>
-                    <br />
-                    {artifacts.transcript
-                      .map((segment: any) => segment.text)
-                      .join(" ")
-                      .slice(0, 150)}
-                  </>
-                ) : (
-                  <>
-                    <br />
-                    {artifacts.missingAudio
-                      ? "视频没有音轨，将按画面分析。"
-                      : "口播文字尚未产出。"}
-                  </>
-                )}
-              </div>
-            </div>
-          )}
           {mode === "transcript" &&
             artifacts.transcriptVersion !== undefined && (
               <p className="artifact-caption">
@@ -233,13 +224,63 @@ function JobRow({
     </>
   );
 }
+
 export function Tasks({ focusBatch }: { focusBatch?: string }) {
+  const { refresh, notify } = useWorkbench();
   const { data, error, loading } = useResource<{ items: AnalysisBatch[] }>(
     "/api/batches",
   );
   const [expanded, setExpanded] = useState<string>();
+  const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
+  const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
+  const [deletingBatch, setDeletingBatch] = useState(false);
+  const [batchActionError, setBatchActionError] = useState("");
   const initializedFocus = useRef<string | undefined>(undefined);
   const batches = data?.items || [];
+
+  // 哪些批次可以安全删除（无 running/queued 任务）
+  const deletableBatches = batches.filter(
+    (b) => !b.jobs.some((job) => ["queued", "running"].includes(job.status)),
+  );
+  const isAllDeletableSelected =
+    deletableBatches.length > 0 &&
+    deletableBatches.every((b) => selectedBatchIds.includes(b.id));
+
+  function toggleSelectAll() {
+    if (isAllDeletableSelected) {
+      setSelectedBatchIds([]);
+    } else {
+      setSelectedBatchIds(deletableBatches.map((b) => b.id));
+    }
+  }
+
+  function toggleBatch(id: string) {
+    setSelectedBatchIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  }
+
+  async function handleBatchDeleteMultiple() {
+    if (!selectedBatchIds.length) return;
+    setDeletingBatch(true);
+    setBatchActionError("");
+    try {
+      await Promise.all(
+        selectedBatchIds.map((id) =>
+          api(`/api/batches/${encodeURIComponent(id)}`, { method: "DELETE" }),
+        ),
+      );
+      setSelectedBatchIds([]);
+      setBatchDeleteConfirmOpen(false);
+      refresh();
+      notify("已批量删除选中的分析批次记录。");
+    } catch (err) {
+      setBatchActionError(errorText(err));
+    } finally {
+      setDeletingBatch(false);
+    }
+  }
+
   useEffect(() => {
     if (
       focusBatch &&
@@ -253,20 +294,34 @@ export function Tasks({ focusBatch }: { focusBatch?: string }) {
       }
     }
   }, [focusBatch, batches]);
+
   return (
     <>
       <div className="page-heading">
         <div>
           <h1>分析任务</h1>
           <p className="page-description">
-            查看实际处理阶段、已产出素材和失败原因。
+            查看实际处理阶段、已产出素材和失败原因，支持多选批量管理清理。
           </p>
         </div>
-        <button className="btn" onClick={() => go("library")}>
-          <Icon name="library" />
-          选择视频
-        </button>
+        <div className="page-actions-group">
+          {deletableBatches.length > 0 && (
+            <label className="batch-select-all-label" title="全选所有可删除的批次记录">
+              <input
+                type="checkbox"
+                checked={isAllDeletableSelected}
+                onChange={toggleSelectAll}
+              />
+              <span>全选可清理</span>
+            </label>
+          )}
+          <button className="btn" onClick={() => go("library")}>
+            <Icon name="library" />
+            选择视频
+          </button>
+        </div>
       </div>
+
       <ErrorBanner error={error} />
       {loading && !data ? (
         <Loading />
@@ -289,19 +344,38 @@ export function Tasks({ focusBatch }: { focusBatch?: string }) {
                 0,
               ) / batch.total
             : 0;
+          const isRunning = batch.jobs.some((job) =>
+            ["queued", "running"].includes(job.status),
+          );
+          const isSelected = selectedBatchIds.includes(batch.id);
+
           return (
             <section
-              className={`task-batch ${focusBatch === batch.id ? "focused-batch" : ""}`}
+              className={`task-batch ${focusBatch === batch.id ? "focused-batch" : ""} ${isSelected ? "selected-batch" : ""}`}
               key={batch.id}
             >
               <div className="batch-heading">
-                <div>
-                  <h2>{batch.name}</h2>
-                  <p className="batch-subtitle">
-                    {date(batch.createdAt)} · {batch.total} 条视频
-                    {batch.failed ? ` · ${batch.failed} 条失败` : ""}
-                  </p>
+                <div className="batch-heading-main">
+                  <label
+                    className={`batch-check-box ${isRunning ? "disabled" : ""}`}
+                    title={isRunning ? "批次内有运行中的任务，不可删除" : "勾选以批量删除"}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={isRunning}
+                      checked={isSelected}
+                      onChange={() => toggleBatch(batch.id)}
+                    />
+                  </label>
+                  <div>
+                    <h2>{batch.name}</h2>
+                    <p className="batch-subtitle">
+                      {date(batch.createdAt)} · {batch.total} 条视频
+                      {batch.failed ? ` · ${batch.failed} 条失败` : ""}
+                    </p>
+                  </div>
                 </div>
+
                 <div className="batch-summary">
                   <div
                     className="batch-progress"
@@ -313,14 +387,17 @@ export function Tasks({ focusBatch }: { focusBatch?: string }) {
                     {batch.completed}/{batch.total} 完成
                   </span>
                   {batch.completed > 0 ? (
-                    <button
-                      className="btn small"
-                      onClick={() =>
-                        go(`results/${encodeURIComponent(batch.id)}`)
-                      }
-                    >
-                      查看结果
-                    </button>
+                    batch.total > 1 ? (
+                      <button
+                        className="btn small quiet"
+                        onClick={() =>
+                          go(`results/${encodeURIComponent(batch.id)}`)
+                        }
+                        title="查看全部视频的批次汇总表格"
+                      >
+                        批次汇总
+                      </button>
+                    ) : null
                   ) : (
                     <span className="subtle-tag">
                       {stateNames[batch.status] || "处理中"}
@@ -328,6 +405,7 @@ export function Tasks({ focusBatch }: { focusBatch?: string }) {
                   )}
                 </div>
               </div>
+
               {batch.jobs.map((job) => (
                 <JobRow
                   key={job.id}
@@ -344,12 +422,85 @@ export function Tasks({ focusBatch }: { focusBatch?: string }) {
           );
         })
       )}
+
+      {/* 批量删除多批次确认弹窗 */}
+      {batchDeleteConfirmOpen && (
+        <dialog
+          className="confirm-dialog"
+          open
+          onCancel={() => setBatchDeleteConfirmOpen(false)}
+        >
+          <div className="dialog-head">
+            <h2>批量删除分析批次</h2>
+            <button
+              className="icon-button"
+              onClick={() => setBatchDeleteConfirmOpen(false)}
+              aria-label="关闭"
+            >
+              <Icon name="close" />
+            </button>
+          </div>
+          {batchActionError && <ErrorBanner error={batchActionError} />}
+          <p className="dialog-body-text">
+            确定要批量删除选中的 <strong>{selectedBatchIds.length}</strong> 个分析批次及其所有任务记录吗？
+          </p>
+          <p className="field-help">
+            此操作仅物理清理已选任务的历史进度记录，不会删除视频库中的视频素材。
+          </p>
+          <div className="dialog-actions">
+            <button
+              className="btn"
+              disabled={deletingBatch}
+              onClick={() => setBatchDeleteConfirmOpen(false)}
+            >
+              取消
+            </button>
+            <button
+              className="btn danger"
+              disabled={deletingBatch}
+              onClick={() => void handleBatchDeleteMultiple()}
+            >
+              {deletingBatch ? "正在批量删除..." : `批量删除 (${selectedBatchIds.length})`}
+            </button>
+          </div>
+        </dialog>
+      )}
+
+      {/* 底部悬浮批量操作栏 */}
+      {selectedBatchIds.length > 0 && (
+        <aside className="selection-bar" aria-label="批次批量操作">
+          <div className="selection-summary">
+            <span className="selection-count">
+              已选中 <strong>{selectedBatchIds.length}</strong> 个分析批次
+            </span>
+          </div>
+          <div className="selection-actions">
+            <button
+              type="button"
+              className="btn quiet"
+              onClick={() => setSelectedBatchIds([])}
+            >
+              取消选择
+            </button>
+            <button
+              type="button"
+              className="btn danger"
+              onClick={() => setBatchDeleteConfirmOpen(true)}
+            >
+              <Icon name="trash" />
+              <span>批量删除 ({selectedBatchIds.length})</span>
+            </button>
+          </div>
+        </aside>
+      )}
+
       <p className="field-help">
         下载、语音识别和模型调用分别执行。网页重连会重新读取持久化任务；电脑休眠或关闭服务期间不会继续处理。
       </p>
     </>
   );
 }
+
 function ResultRow({ job }: { job: Job }) {
   const mode = job.mode || "hook";
   const route =
@@ -407,6 +558,7 @@ function ResultRow({ job }: { job: Job }) {
     </tr>
   );
 }
+
 export function Results({ batchId }: { batchId: string }) {
   const { data, error, loading } = useResource<AnalysisBatch>(
     `/api/batches/${encodeURIComponent(batchId)}`,

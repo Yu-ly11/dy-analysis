@@ -6,6 +6,23 @@ export type CreationStore =
       | "getScriptVersion"
       | "insertScriptVersion"
       | "scriptVersionsForProject"
+      | "getVideo"
+      | "analysesForVideo"
+      | "fullAnalysesForVideo"
+      | "transcriptsForVideo"
+    >;
+
+export type VideoScriptStore =
+  import("../settings/service.ts").ResolveRoleConfigStore &
+    Pick<
+      StoragePort,
+      | "getVideo"
+      | "analysesForVideo"
+      | "fullAnalysesForVideo"
+      | "transcriptsForVideo"
+      | "saveVideoScript"
+      | "scriptsForVideo"
+      | "deleteVideoScript"
     >;
 import type { StoragePort } from "../../../contracts/storage.ts";
 
@@ -37,7 +54,9 @@ import type { CompletionClient } from "../../../contracts/models.ts";
 import type { ModelConfig } from "../../../contracts/types.ts";
 export function createScriptService(
   completion: CompletionClient,
-  configForRole: (store: CreationStore) => ModelConfig,
+  configForRole: (
+    store: import("../settings/service.ts").ResolveRoleConfigStore,
+  ) => ModelConfig,
 ) {
   async function rewriteScript(
     store: CreationStore,
@@ -112,5 +131,146 @@ export function createScriptService(
     );
   }
 
-  return { rewriteScript };
+  async function remixVideoScript(
+    store: VideoScriptStore,
+    videoId: string,
+    options: {
+      topic: string;
+      sellingPoints?: string;
+      tone?: string;
+      targetAudience?: string;
+    },
+    signal?: AbortSignal,
+  ) {
+    const video = store.getVideo(videoId);
+    if (!video) throw new Error("对标视频不存在。");
+    if (!options.topic || !options.topic.trim()) {
+      throw new Error("请填写本次仿写的目标主题或产品。");
+    }
+
+    const hookAnalyses = store.analysesForVideo(videoId);
+    const fullAnalyses = store.fullAnalysesForVideo(videoId);
+    const transcripts = store.transcriptsForVideo(videoId);
+
+    const latestHook = hookAnalyses[0];
+    const latestFull = fullAnalyses[0];
+    const latestTranscript = transcripts[0];
+
+    const sourceContext = {
+      title: video.title || "未知标题",
+      author: video.authorName || "未知作者",
+      durationSec: video.durationMs ? Math.round(video.durationMs / 1000) : 60,
+      hookReport: latestHook ? latestHook.report : null,
+      fullAnalysisReport: latestFull ? latestFull.report : null,
+      transcriptSnippet: latestTranscript?.text
+        ? latestTranscript.text.slice(0, 1500)
+        : null,
+    };
+
+    const systemPrompt = `你是一位拥有千万级爆款操盘经验的短视频主编兼分镜导演。
+你的任务是：深度解构原对标爆款视频的【黄金前3秒钩子模式】与【爆款叙事节奏结构】，
+将其成功的心智锚点（痛点引发、视觉悬念、反转承接、产品转化）精准迁移到用户的新主题中，
+输出一份结构严密、可直接指导实操拍摄剪辑的【分镜仿写脚本模板】。
+
+生成规范与要求：
+1. 分镜数量：规划 4~7 个分镜，严格匹配短视频节奏（黄金开头钩子 -> 痛点共鸣/反转 -> 核心价值/解法呈现 -> 信任背书/细节 -> 结尾行动号召 CTA）。
+2. 每个分镜必须提供：
+   - id: 字符串，形如 "s1", "s2", "s3"...
+   - shotType: 景别与机位，如 "特写镜头"、"正面中景"、"快切微距"、"POV第一视角"、"空镜演示"
+   - 画面: 详细的视觉拍摄指导、运镜轨迹、出镜人物动作与道具
+   - 台词: 真实、自然的口播台词（大白话、有抓手、无废话、短句连贯）
+   - 字幕: 屏幕重点强化花字文案（4-10字，极具视觉冲击力）
+   - 素材需求: 拍摄道具、B-roll补充镜头或音效提示
+   - durationSec: 该分镜建议秒数（整数，如 3, 5, 8）
+3. 严格遵循真实创作原则：不凭空捏造虚假检测报告、虚假专利或虚假科研背书；如遇缺失具体参数的事实，用 "[待填品牌名]"、"[待填规格]" 等占位符清晰标出。
+4. 输出必须为合法 JSON 对象，格式如下：
+{
+  "title": "脚本拟定标题",
+  "hookTechnique": "一句话说明原视频采用的黄金开头钩子类型与仿写切入点",
+  "coreAngle": "本次仿写脚本的核心痛点/切入角度",
+  "estimatedDurationSec": 45,
+  "scenes": [
+    {
+      "id": "s1",
+      "shotType": "头部特写",
+      "画面": "...",
+      "台词": "...",
+      "字幕": "...",
+      "素材需求": "...",
+      "durationSec": 3
+    }
+  ]
+}`;
+
+    const userPrompt = JSON.stringify({
+      targetRequirement: {
+        topic: options.topic.trim(),
+        sellingPoints: options.sellingPoints?.trim() || "提炼符合主题的核心价值",
+        tone: options.tone?.trim() || "真实口播测评 / 痛点种草",
+        targetAudience: options.targetAudience?.trim() || "广大短视频受众",
+      },
+      referenceVideo: sourceContext,
+    });
+
+    const config = configForRole(store);
+    const answer = await completion(
+      config,
+      [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+      4096,
+      signal,
+    );
+
+    const raw = answer.result;
+    if (!raw || typeof raw !== "object") {
+      throw new Error("模型未返回合法的分镜脚本 JSON。");
+    }
+
+    const normalized = normalizeScript(raw);
+    const title =
+      typeof raw.title === "string" ? raw.title : `${options.topic} - 仿写脚本`;
+    const hookTechnique =
+      typeof raw.hookTechnique === "string"
+        ? raw.hookTechnique
+        : "提炼原视频黄金前3秒痛点切入模式";
+    const coreAngle =
+      typeof raw.coreAngle === "string" ? raw.coreAngle : options.topic;
+    const estimatedDurationSec =
+      typeof raw.estimatedDurationSec === "number"
+        ? raw.estimatedDurationSec
+        : 45;
+
+    let savedRecord: any = undefined;
+    if (typeof (store as any).saveVideoScript === "function") {
+      savedRecord = store.saveVideoScript({
+        videoId,
+        title,
+        topic: options.topic,
+        sellingPoints: options.sellingPoints || "",
+        tone: options.tone || "",
+        targetAudience: options.targetAudience || "",
+        hookTechnique,
+        coreAngle,
+        estimatedDurationSec,
+        scenes: normalized.scenes,
+      });
+    }
+
+    return {
+      id: savedRecord?.id,
+      title,
+      hookTechnique,
+      coreAngle,
+      estimatedDurationSec,
+      targetTopic: options.topic,
+      sourceVideoId: videoId,
+      sourceVideoTitle: video.title || "未知标题",
+      scenes: normalized.scenes,
+      createdAt: savedRecord?.createdAt || Date.now(),
+    };
+  }
+
+  return { rewriteScript, remixVideoScript };
 }

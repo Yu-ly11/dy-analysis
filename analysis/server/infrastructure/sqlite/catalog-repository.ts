@@ -347,6 +347,11 @@ export class CatalogRepository {
         "SELECT id,artifacts FROM analyses WHERE video_id=? ORDER BY version DESC LIMIT 1",
       )
       .get(row.id) as any;
+    const fullAnalysis = this.context.db
+      .prepare(
+        "SELECT id FROM full_video_analyses WHERE video_id=? ORDER BY version DESC LIMIT 1",
+      )
+      .get(row.id) as any;
     const localCover = analysis
       ? parse(analysis.artifacts).frames?.[0]?.url
       : "";
@@ -381,8 +386,9 @@ export class CatalogRepository {
       updatedAt: row.updated_at,
       batchId: row.batch_id,
       keyword: row.keyword,
-      status: latest?.status || (analysis ? "completed" : "unanalysed"),
+      status: latest?.status || (analysis || fullAnalysis ? "completed" : "unanalysed"),
       latestAnalysisId: analysis?.id || null,
+      latestFullAnalysisId: fullAnalysis?.id || null,
       raw: parse(row.raw),
     };
   }

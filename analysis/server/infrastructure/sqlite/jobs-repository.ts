@@ -500,4 +500,47 @@ export class JobsRepository {
       return this.dependencies.getFullAnalysis(analysisId)!;
     });
   }
+
+  deleteBatch(batchId: string) {
+    if (!batchId || typeof batchId !== "string") {
+      throw Object.assign(new Error("无效的批次ID"), { status: 400 });
+    }
+    return this.context.transaction(() => {
+      const active = this.context.db
+        .prepare(
+          "SELECT 1 FROM jobs WHERE batch_id=? AND status IN ('queued','running') LIMIT 1",
+        )
+        .get(batchId);
+      if (active)
+        throw Object.assign(
+          new Error("当前批次仍有正在处理或排队中的任务，无法删除。"),
+          { status: 409 },
+        );
+      this.context.db.prepare("DELETE FROM jobs WHERE batch_id=?").run(batchId);
+      this.context.db
+        .prepare("DELETE FROM analysis_batches WHERE id=?")
+        .run(batchId);
+      this.context.addEvent("batch.deleted", { batchId });
+      return { ok: true };
+    });
+  }
+
+  deleteJob(jobId: string) {
+    if (!jobId || typeof jobId !== "string") {
+      throw Object.assign(new Error("无效的任务ID"), { status: 400 });
+    }
+    return this.context.transaction(() => {
+      const job = this.context.db
+        .prepare("SELECT status, batch_id FROM jobs WHERE id=?")
+        .get(jobId) as any;
+      if (!job) throw Object.assign(new Error("任务不存在"), { status: 404 });
+      if (["queued", "running"].includes(job.status))
+        throw Object.assign(new Error("处理中或排队中的任务无法删除。"), {
+          status: 409,
+        });
+      this.context.db.prepare("DELETE FROM jobs WHERE id=?").run(jobId);
+      this.context.addEvent("job.deleted", { jobId });
+      return { ok: true };
+    });
+  }
 }

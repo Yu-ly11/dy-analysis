@@ -15,6 +15,7 @@ import type {
   TranscriptVersion,
   Video,
 } from "../../shared/types";
+import { RemixScriptModal } from "../scripts/remix-modal";
 
 const precisionLabel = {
   none: "无时间",
@@ -286,6 +287,7 @@ export function FullDetail({
   const [seekNonce, setSeekNonce] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [showRemix, setShowRemix] = useState(false);
   const playerRef = useRef<HTMLVideoElement>(null);
   const versions = history.data?.items || [];
   const analysisId = selectedId || versions[0]?.id;
@@ -376,6 +378,15 @@ export function FullDetail({
           >
             <Icon name="refresh" />
             {busy ? "正在创建任务" : "重新分析全片"}
+          </button>
+          <button
+            className="btn primary"
+            disabled={!v || v.isImage}
+            onClick={() => setShowRemix(true)}
+            title="基于当前全片结构，仿写分镜脚本"
+          >
+            <Icon name="spark" />
+            仿写分镜
           </button>
         </div>
       </div>
@@ -489,6 +500,9 @@ export function FullDetail({
           </section>
           <StructureReport analysis={analysis.data} video={v} onSeek={seek} />
         </div>
+      )}
+      {showRemix && v && (
+        <RemixScriptModal video={v} onClose={() => setShowRemix(false)} />
       )}
     </>
   );

@@ -19,20 +19,48 @@ import { ScriptPanel } from "../scripts/script-panel";
 import { ChatColumn } from "./chat-panel";
 import { ComparisonPanel } from "./comparison-panel";
 import { MaterialsPanel } from "./materials-panel";
-function ProjectRow({ project }: { project: ResearchProject }) {
+function ProjectRow({
+  project,
+  isSelected,
+  onToggle,
+}: {
+  project: ResearchProject;
+  isSelected: boolean;
+  onToggle: (id: string) => void;
+}) {
   return (
-    <button
-      className="project-row"
+    <div
+      className={`project-row ${isSelected ? "selected" : ""}`}
+      role="button"
+      tabIndex={0}
       onClick={() => go(`project/${encodeURIComponent(project.id)}`)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          go(`project/${encodeURIComponent(project.id)}`);
+        }
+      }}
     >
-      <div>
+      <label
+        className="project-check-wrap"
+        title="勾选此项目进行批量操作"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <input
+          type="checkbox"
+          checked={isSelected}
+          onChange={() => onToggle(project.id)}
+        />
+      </label>
+      <div className="project-row-main">
         <h3>{project.title}</h3>
         <p className="field-help">{project.goal || "还没有填写研究目标"}</p>
       </div>
-      <span className="subtle-tag">{project.videoCount ?? 0} 条素材</span>
-      <span className="field-help">{date(project.updatedAt)}</span>
-      <Icon name="chevron" />
-    </button>
+      <div className="project-row-meta">
+        <span className="subtle-tag">{project.videoCount ?? 0} 条素材</span>
+        <span className="field-help">{date(project.updatedAt)}</span>
+        <Icon name="chevron" />
+      </div>
+    </div>
   );
 }
 
@@ -45,6 +73,48 @@ export function Projects() {
   const [goal, setGoal] = useState("");
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
+  const projects = data?.items || [];
+  const isAllSelected =
+    projects.length > 0 && projects.every((p) => selectedIds.includes(p.id));
+
+  function toggleSelectAll() {
+    if (isAllSelected) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(projects.map((p) => p.id));
+    }
+  }
+
+  function toggleProject(id: string) {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  }
+
+  async function handleBatchDelete() {
+    if (!selectedIds.length) return;
+    setDeleting(true);
+    setActionError("");
+    try {
+      await Promise.all(
+        selectedIds.map((id) =>
+          api(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
+        ),
+      );
+      setSelectedIds([]);
+      setBatchDeleteConfirmOpen(false);
+      refresh();
+      notify("已批量删除选中的研究项目。");
+    } catch (err) {
+      setActionError(errorText(err));
+    } finally {
+      setDeleting(false);
+    }
+  }
   async function create() {
     setBusy(true);
     setActionError("");
@@ -110,7 +180,7 @@ export function Projects() {
       <ErrorBanner error={error} />
       {loading && !data ? (
         <Loading />
-      ) : !data?.items.length ? (
+      ) : !projects.length ? (
         <Empty title="还没有研究项目" icon="agent">
           <p>
             创建项目后加入素材，Agent
@@ -118,11 +188,98 @@ export function Projects() {
           </p>
         </Empty>
       ) : (
-        <div className="project-list">
-          {data.items.map((project) => (
-            <ProjectRow key={project.id} project={project} />
-          ))}
-        </div>
+        <>
+          <div className="project-list-toolbar">
+            <label className="project-select-all" title="全选所有研究项目">
+              <input
+                type="checkbox"
+                checked={isAllSelected}
+                onChange={toggleSelectAll}
+              />
+              <span>全选项目 ({projects.length})</span>
+            </label>
+          </div>
+          <div className="project-list">
+            {projects.map((project) => (
+              <ProjectRow
+                key={project.id}
+                project={project}
+                isSelected={selectedIds.includes(project.id)}
+                onToggle={toggleProject}
+              />
+            ))}
+          </div>
+        </>
+      )}
+
+      {/* 批量删除多项目弹窗 */}
+      {batchDeleteConfirmOpen && (
+        <dialog
+          className="confirm-dialog"
+          open
+          onCancel={() => setBatchDeleteConfirmOpen(false)}
+        >
+          <div className="dialog-head">
+            <h2>批量删除研究项目</h2>
+            <button
+              className="icon-button"
+              onClick={() => setBatchDeleteConfirmOpen(false)}
+              aria-label="关闭"
+            >
+              <Icon name="close" />
+            </button>
+          </div>
+          <p className="dialog-body-text">
+            确定要彻底批量删除选中的 <strong>{selectedIds.length}</strong> 个研究项目吗？
+          </p>
+          <p className="field-help">
+            所选项目内的 Agent 对话记录、比较分析与生成脚本将被一并移除，关联视频素材仍保留在视频库中。
+          </p>
+          <div className="dialog-actions">
+            <button
+              className="btn"
+              disabled={deleting}
+              onClick={() => setBatchDeleteConfirmOpen(false)}
+            >
+              取消
+            </button>
+            <button
+              className="btn danger"
+              disabled={deleting}
+              onClick={() => void handleBatchDelete()}
+            >
+              {deleting ? "正在批量删除..." : `彻底批量删除 (${selectedIds.length})`}
+            </button>
+          </div>
+        </dialog>
+      )}
+
+      {/* 底部悬浮批量操作栏 */}
+      {selectedIds.length > 0 && (
+        <aside className="selection-bar" aria-label="项目批量操作">
+          <div className="selection-summary">
+            <span className="selection-count">
+              已选中 <strong>{selectedIds.length}</strong> 个研究项目
+            </span>
+          </div>
+          <div className="selection-actions">
+            <button
+              type="button"
+              className="btn quiet"
+              onClick={() => setSelectedIds([])}
+            >
+              取消选择
+            </button>
+            <button
+              type="button"
+              className="btn danger"
+              onClick={() => setBatchDeleteConfirmOpen(true)}
+            >
+              <Icon name="trash" />
+              <span>批量删除 ({selectedIds.length})</span>
+            </button>
+          </div>
+        </aside>
       )}
     </>
   );
@@ -135,7 +292,25 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
   const [tab, setTab] = useState<"materials" | "comparisons" | "scripts">(
     "materials",
   );
-  const { refresh } = useWorkbench();
+  const { refresh, notify } = useWorkbench();
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
+  async function handleDeleteDetail() {
+    setDeleting(true);
+    try {
+      await api(`/api/projects/${encodeURIComponent(projectId)}`, {
+        method: "DELETE",
+      });
+      refresh();
+      notify("研究项目已删除。");
+      go("projects");
+    } catch (err) {
+      notify(errorText(err));
+    } finally {
+      setDeleting(false);
+    }
+  }
   const runDetail = useResource<AgentRunDetail>(
     data?.run ? `/api/runs/${encodeURIComponent(data.run.id)}` : null,
   );
@@ -177,6 +352,14 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
           <button className="btn" onClick={() => setTab("comparisons")}>
             <Icon name="compare" />
             比较报告
+          </button>
+          <button
+            className="btn danger"
+            onClick={() => setConfirmDelete(true)}
+            title="彻底删除此研究项目"
+          >
+            <Icon name="trash" />
+            删除项目
           </button>
         </div>
       </div>
@@ -284,6 +467,46 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
             )}
           </section>
         </div>
+      )}
+      {confirmDelete && data && (
+        <dialog
+          className="confirm-dialog"
+          open
+          onCancel={() => setConfirmDelete(false)}
+        >
+          <div className="dialog-head">
+            <h2>确认删除研究项目</h2>
+            <button
+              className="icon-button"
+              onClick={() => setConfirmDelete(false)}
+              aria-label="关闭"
+            >
+              <Icon name="close" />
+            </button>
+          </div>
+          <p className="dialog-body-text">
+            确定要彻底删除研究项目 <strong>“{data.title}”</strong> 吗？
+          </p>
+          <p className="field-help">
+            该项目的 Agent 对话记录、比较分析与生成脚本将被一并移除，关联素材仍保留在视频库中。
+          </p>
+          <div className="dialog-actions">
+            <button
+              className="btn"
+              disabled={deleting}
+              onClick={() => setConfirmDelete(false)}
+            >
+              取消
+            </button>
+            <button
+              className="btn danger"
+              disabled={deleting}
+              onClick={() => void handleDeleteDetail()}
+            >
+              {deleting ? "正在删除..." : "彻底删除"}
+            </button>
+          </div>
+        </dialog>
       )}
     </>
   );

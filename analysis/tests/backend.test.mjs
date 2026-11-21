@@ -133,3 +133,58 @@ test('HTTP同步配对、来源限制、真实上传校验、媒体Range和持�
   abort.abort(); assert.match(content, /verification.marker/);
   assert.ok(!JSON.stringify(store.dashboard()).includes(token));
 });
+
+test('单视频仿写分镜入库、回溯、删除及分析任务批次清理', async t => {
+  const store = await fixture(t);
+  store.upsertEntity('video', 'v-script-test', sample('v-script-test', Date.now()));
+
+  // 1. 保存仿写脚本
+  const saved1 = store.saveVideoScript({
+    videoId: 'v-script-test',
+    title: '降噪耳机脚本v1',
+    topic: '降噪耳机',
+    sellingPoints: '40dB降噪',
+    tone: '口播',
+    targetAudience: '打工人',
+    hookTechnique: '痛点提问',
+    coreAngle: '办公室噪音',
+    estimatedDurationSec: 40,
+    scenes: [{ id: 's1', 画面: '工位', 台词: '好吵', durationSec: 3 }],
+  });
+  assert.ok(saved1.id);
+  assert.equal(saved1.title, '降噪耳机脚本v1');
+
+  // 2. 保存第二个版本
+  const saved2 = store.saveVideoScript({
+    videoId: 'v-script-test',
+    title: '降噪耳机脚本v2',
+    topic: '降噪耳机2',
+    sellingPoints: '长续航',
+    tone: '搞笑',
+    targetAudience: '学生',
+    hookTechnique: '反转',
+    coreAngle: '室友打呼',
+    estimatedDurationSec: 35,
+    scenes: [{ id: 's1', 画面: '宿舍', 台词: '呼噜声震天', durationSec: 4 }],
+  });
+
+  // 3. 历史版本列表倒序
+  const scripts = store.scriptsForVideo('v-script-test');
+  assert.equal(scripts.length, 2);
+  assert.equal(scripts[0].id, saved2.id);
+  assert.equal(scripts[1].id, saved1.id);
+
+  // 4. 删除版本
+  store.deleteVideoScript(saved1.id);
+  assert.equal(store.scriptsForVideo('v-script-test').length, 1);
+  assert.equal(store.getVideoScript(saved1.id), null);
+
+  // 5. 批次与任务清理
+  const batch = store.createAnalysis(['v-script-test']);
+  assert.throws(() => store.deleteBatch(batch.batchId), /正在处理|排队/);
+  const job = store.claimNextJob();
+  store.failJob(job.id, '测试错误', job.attempt);
+  store.deleteBatch(batch.batchId);
+  assert.equal(store.getBatch(batch.batchId), null);
+  assert.equal(store.getJob(job.id), null);
+});

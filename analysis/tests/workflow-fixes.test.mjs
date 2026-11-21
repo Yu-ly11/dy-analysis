@@ -76,3 +76,81 @@ test('跨视频比较拒绝不存在的来源；有效报告覆盖范围由实�
  const result=await compareProject(store,project.id,'比较');assert.deepEqual(result.report.coverage,{included:['v1'],missing:['v2']});
  await assert.rejects(compareProject(store,project.id,'比较',['v1','outside']),/当前研究项目/);
 });
+
+test('单视频一键仿写分镜脚本能够复用对标视频的开头与节奏，生成规范分镜', async (t) => {
+  const { createScriptService } = await import('../server/modules/creation/script.ts');
+  const mockVideo = { id: 'v_ref', title: '爆款鱼油测评', authorName: '达人', durationMs: 45000 };
+  const mockHook = { report: { hook_type: '痛点提问', visual_hook: '放大对比' } };
+  const mockStore = {
+    getVideo: (id) => (id === 'v_ref' ? mockVideo : null),
+    analysesForVideo: () => [mockHook],
+    fullAnalysesForVideo: () => [],
+    transcriptsForVideo: () => [{ text: '你吃的鱼油真的有用吗？' }],
+    getBrief: () => null,
+    getScriptVersion: () => null,
+    insertScriptVersion: () => {},
+    scriptVersionsForProject: () => [],
+    saveVideoScript: (item) => ({ id: 'vs_mock_1', ...item }),
+  };
+
+  const service = createScriptService(
+    async (_config, messages) => {
+      const payload = JSON.parse(messages[1].content);
+      assert.equal(payload.targetRequirement.topic, '降噪耳机');
+      return {
+        result: {
+          title: '降噪耳机仿写脚本',
+          hookTechnique: '痛点提问 + 视觉对比',
+          coreAngle: '办公室太吵无法专心',
+          estimatedDurationSec: 40,
+          scenes: [
+            { id: 's1', shotType: '特写', 画面: '工位嘈杂特写', 台词: '你是不是也每天被隔壁敲键盘吵得头大？', 字幕: '办公室噪音太痛苦', durationSec: 3 },
+            { id: 's2', shotType: '中景', 画面: '戴上耳机瞬间安静', 台词: '戴上它整个世界瞬间安静。', durationSec: 5 }
+          ]
+        },
+        usage: {},
+        model: 'test-model'
+      };
+    },
+    () => ({ baseUrl: 'http://localhost/v1', model: 'fixture', apiKey: '', timeoutMs: 1000 })
+  );
+
+  const res = await service.remixVideoScript(mockStore, 'v_ref', {
+    topic: '降噪耳机',
+    sellingPoints: '40dB深度降噪、零感佩戴'
+  });
+
+  assert.equal(res.title, '降噪耳机仿写脚本');
+  assert.equal(res.targetTopic, '降噪耳机');
+  assert.equal(res.scenes.length, 2);
+  assert.equal(res.scenes[0].id, 's1');
+  assert.equal(res.scenes[0].画面, '工位嘈杂特写');
+});
+
+test('全片分析汇总容错自愈：当模型漏填或别名引用观察段落时，自动对齐不抛错', async (t) => {
+  const { validateFullReport } = await import('../server/modules/analysis/full.ts');
+  const mockWindows = [
+    { id: 'w1s1', role: '开场介绍', observation: '医生讲解高蛋白', interpretation: '树立权威', start: 0, end: 15, frameIds: ['f0'], transcriptIds: ['t0'] },
+    { id: 'w2s1', role: '核心推荐', observation: '拿出深海鱼油', interpretation: '给出方案', start: 15, end: 45, frameIds: ['f1'], transcriptIds: ['t1'] },
+  ];
+  const mockFrames = [{ id: 'f0', time: 3.2 }, { id: 'f1', time: 20.5 }];
+
+  // 模拟模型输出：段落 1 漏填了 frameRefs（为空数组），段落 2 使用了 segmentRefs 别名
+  const rawModelOutput = {
+    overview: { topic: '鱼油科普', contentType: '口播', organization: '总分' },
+    segments: [
+      { id: 's1', role: '权威开场', observation: '医生讲解', interpretation: '吸引信任', start: 0, end: 15, frameRefs: [] },
+      { id: 's2', role: '方案给出', observation: '推荐鱼油', interpretation: '解决方案', start: 15, end: 45, segmentRefs: ['w2s1'] },
+    ],
+    structureSummary: '医生先讲原理再推荐鱼油',
+    transitions: ['自然过渡'],
+    ending: '号召点赞',
+    reusablePatterns: [{ text: '权威背书转产品', segmentRefs: ['w1s1'] }],
+    uncertainties: [],
+  };
+
+  const report = validateFullReport(rawModelOutput, mockWindows, mockFrames, 60);
+  assert.equal(report.segments.length, 2);
+  assert.deepEqual(report.segments[0].frameRefs, ['f0']);
+  assert.deepEqual(report.segments[1].frameRefs, ['f1']);
+});

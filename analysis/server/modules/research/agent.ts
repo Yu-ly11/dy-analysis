@@ -41,22 +41,33 @@ export function createAgentRunner(
         rounds++;
         const messages = store.runMessages(runId).slice(-MAX_HISTORY_MESSAGES);
         const context = projectContext(store, run.projectId);
-        const history = messages.map((message) => ({
-          role:
-            message.role === "user"
-              ? "user"
-              : message.role === "assistant"
-                ? "assistant"
-                : "user",
-          content:
-            message.kind === "plan"
-              ? `[计划] ${JSON.stringify(message.content)}`
-              : message.kind === "proposal"
-                ? `[提案等待确认] ${JSON.stringify(message.content)}`
-                : typeof message.content === "string"
-                  ? message.content
-                  : JSON.stringify(message.content),
-        }));
+        const history = messages.map((message) => {
+          let textContent = "";
+          if (message.kind === "plan") {
+            textContent = `[计划] ${JSON.stringify(message.content)}`;
+          } else if (message.kind === "proposal") {
+            textContent = `[提案等待确认] ${JSON.stringify(message.content)}`;
+          } else if (typeof message.content === "string") {
+            textContent = message.content;
+          } else if (
+            message.content &&
+            typeof message.content === "object" &&
+            "text" in (message.content as any)
+          ) {
+            textContent = String((message.content as any).text);
+          } else {
+            textContent = JSON.stringify(message.content);
+          }
+          return {
+            role:
+              message.role === "user"
+                ? "user"
+                : message.role === "assistant"
+                  ? "assistant"
+                  : "user",
+            content: textContent,
+          };
+        });
         const chat = [
           {
             role: "system",
@@ -67,12 +78,24 @@ export function createAgentRunner(
             : []),
           ...history,
         ];
+        const lastMsg = messages[messages.length - 1];
+        const isUserRecentQuestion =
+          lastMsg &&
+          lastMsg.role === "user" &&
+          (lastMsg.kind === "chat" ||
+            (lastMsg.content &&
+              typeof lastMsg.content === "object" &&
+              "text" in (lastMsg.content as any)));
+
+        const promptInstruction = isUserRecentQuestion
+          ? '优先针对用户最新提问/反馈做出清晰、专业的回答。如涉及素材溯源，请结合当前项目素材列出引用的视频标题、作者及论据贡献。如无需调用复杂工具，plan请设为null。仅返回控制JSON：{plan:null或数组,message:给用户的非空文字,tool:null或{name,args},waitingFor:null或{type:"clarification"}}。严禁答非所问，严禁盲目复读推销。'
+          : '继续执行当前目标。仅返回控制JSON：{plan:null或数组,message:给用户的非空文字,tool:null或{name,args},waitingFor:null或{type:"clarification"}}。调用工具后等待真实结果。不要空对象结束。';
+
         chat.push({
           role: "user",
-          content:
-            '继续执行当前目标。仅返回控制JSON：{plan:null或数组,message:给用户的非空文字,tool:null或{name,args},waitingFor:null或{type:"clarification"}}。调用工具后等待真实结果。不要空对象结束。',
+          content: promptInstruction,
         });
-        const answer = await completion(config, chat, 2200, signal);
+        const answer = await completion(config, chat, 4096, signal);
         const parsed = answer.result;
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
           throw new Error("Agent 输出不是 JSON 对象。");

@@ -94,6 +94,25 @@ export function ChatColumn({
       setBusy(false);
     }
   }
+  async function retryRun() {
+    if (busy || !run) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/api/runs/${encodeURIComponent(run.id)}/messages`, {
+        method: "POST",
+        body: JSON.stringify({
+          content: "上一轮未正常结束，请检查前置条件与字数限制，继续完成分析或创作。",
+        }),
+      });
+      refresh();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const tools = run?.toolCalls || [];
   const active =
     run && ["queued", "running", "waiting_for_input"].includes(run.status);
@@ -185,7 +204,7 @@ export function ChatColumn({
               <MessageBubble key={message.id} message={message} />
             ))}
             {!!tools.length && (
-              <details className="agent-tools-collapse">
+              <details className="agent-tools-collapse" open={run?.status === "failed"}>
                 <summary>
                   <Icon name="plug" />
                   工具执行记录 ({tools.length})
@@ -199,7 +218,7 @@ export function ChatColumn({
                       <span className="tool-call-name">
                         {toolNames[call.tool] || call.tool}
                       </span>
-                      <span className={`tool-call-status ${call.status}`}>
+                      <span className={`tool-call-status ${call.status}`} title={call.error || ""}>
                         {call.status === "completed"
                           ? "✓ 完成"
                           : call.status === "failed"
@@ -219,21 +238,29 @@ export function ChatColumn({
             onReject={(type, id) => void confirmProposal(type, id, false)}
           />
           {run.status === "failed" && (
-            <div className="warning-note">
-              <Icon name="error" />
-              {run.error || "Agent 执行失败。"}
+            <div className="chat-alert-banner is-failed">
+              <div className="chat-alert-content">
+                <Icon name="error" />
+                <span className="chat-alert-text">{run.error || "Agent 执行中断。"}</span>
+              </div>
+              <button
+                className="btn retry-btn"
+                disabled={busy}
+                onClick={() => void retryRun()}
+                title="重新向 Agent 请求继续"
+              >
+                <Icon name="refresh" />
+                重试本轮
+              </button>
             </div>
           )}
           {(run.status === "completed" || run.status === "partial") && (
-            <div className="agent-notice">
-              <Icon name="check" />
-              本轮{run.status === "partial" ? "部分" : ""}完成，可继续追加要求。
+            <div className="chat-alert-banner is-success">
+              <div className="chat-alert-content">
+                <Icon name="check" />
+                <span>本轮{run.status === "partial" ? "部分" : ""}已完成，可在下方输入新要求继续对话。</span>
+              </div>
             </div>
-          )}
-          {!active && run.status !== "waiting_for_input" && (
-            <button className="text-button" onClick={() => void send()}>
-              继续对话
-            </button>
           )}
           <div className="chat-input">
             {active && run.status !== "waiting_for_input" ? (

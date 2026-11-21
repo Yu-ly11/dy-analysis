@@ -34,6 +34,17 @@ export interface ApplicationServices {
     instruction: string,
     signal?: AbortSignal,
   ): Promise<ScriptVersionRecord>;
+  remixVideoScript(
+    store: import("./creation/script.ts").VideoScriptStore,
+    videoId: string,
+    options: {
+      topic: string;
+      sellingPoints?: string;
+      tone?: string;
+      targetAudience?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<any>;
   testCapability(
     config: ModelConfig,
     capability: string,

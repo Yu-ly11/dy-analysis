@@ -33,7 +33,30 @@ export type Video = {
   keyword?: string;
   status: VideoStatus;
   latestAnalysisId?: string;
+  latestFullAnalysisId?: string | null;
   raw?: Record<string, unknown>;
+};
+export type VideoScript = {
+  id: string;
+  videoId: string;
+  title: string;
+  topic: string;
+  sellingPoints: string;
+  tone: string;
+  targetAudience: string;
+  hookTechnique: string;
+  coreAngle: string;
+  estimatedDurationSec: number;
+  scenes: Array<{
+    id: string;
+    shotType?: string;
+    画面: string;
+    台词: string;
+    字幕?: string;
+    素材需求?: string;
+    durationSec?: number;
+  }>;
+  createdAt: number;
 };
 export type Frame = { id: string; time: number; url: string };
 export type Transcript = {

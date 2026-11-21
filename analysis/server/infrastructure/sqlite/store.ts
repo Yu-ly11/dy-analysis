@@ -24,6 +24,36 @@ export class WorkbenchStore {
   deleteRoleBinding(role: string) {
     return this.settings.deleteRoleBinding(role);
   }
+  saveVideoScript(
+    ...args: Parameters<CreationRepository["saveVideoScript"]>
+  ): ReturnType<CreationRepository["saveVideoScript"]> {
+    return this.creation.saveVideoScript(...args);
+  }
+  getVideoScript(
+    ...args: Parameters<CreationRepository["getVideoScript"]>
+  ): ReturnType<CreationRepository["getVideoScript"]> {
+    return this.creation.getVideoScript(...args);
+  }
+  scriptsForVideo(
+    ...args: Parameters<CreationRepository["scriptsForVideo"]>
+  ): ReturnType<CreationRepository["scriptsForVideo"]> {
+    return this.creation.scriptsForVideo(...args);
+  }
+  deleteVideoScript(
+    ...args: Parameters<CreationRepository["deleteVideoScript"]>
+  ): ReturnType<CreationRepository["deleteVideoScript"]> {
+    return this.creation.deleteVideoScript(...args);
+  }
+  deleteBatch(
+    ...args: Parameters<JobsRepository["deleteBatch"]>
+  ): ReturnType<JobsRepository["deleteBatch"]> {
+    return this.jobs.deleteBatch(...args);
+  }
+  deleteJob(
+    ...args: Parameters<JobsRepository["deleteJob"]>
+  ): ReturnType<JobsRepository["deleteJob"]> {
+    return this.jobs.deleteJob(...args);
+  }
 
   readonly dataDir: string;
   readonly db: DatabaseSync;

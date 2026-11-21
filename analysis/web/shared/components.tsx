@@ -317,10 +317,12 @@ export function Preview({
   video,
   onClose,
   onAnalyze,
+  onRemix,
 }: {
   video: Video;
   onClose: () => void;
   onAnalyze: (video: Video) => void;
+  onRemix?: (video: Video) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -366,16 +368,48 @@ export function Preview({
         <button className="btn" onClick={onClose}>
           关闭
         </button>
-        {video.latestAnalysisId ? (
+        {!video.isImage && onRemix && (
           <button
-            className="btn primary"
+            className="btn"
             onClick={() => {
               onClose();
-              go(`detail/${encodeURIComponent(video.id)}`);
+              onRemix(video);
             }}
+            title="基于该视频提取黄金钩子与节奏，仿写分镜脚本"
           >
-            查看已有分析
+            <Icon name="spark" />
+            仿写分镜
           </button>
+        )}
+        {video.latestAnalysisId || video.latestFullAnalysisId || video.status === "completed" ? (
+          <>
+            {!video.isImage && (
+              <button
+                className="btn"
+                disabled={["running", "queued"].includes(video.status)}
+                onClick={() => {
+                  onClose();
+                  onAnalyze(video);
+                }}
+                title="重新分析开头"
+              >
+                重新分析
+              </button>
+            )}
+            <button
+              className="btn primary"
+              onClick={() => {
+                onClose();
+                const targetRoute =
+                  video.latestFullAnalysisId && !video.latestAnalysisId
+                    ? `full/${encodeURIComponent(video.id)}`
+                    : `detail/${encodeURIComponent(video.id)}`;
+                go(targetRoute);
+              }}
+            >
+              查看分析结果
+            </button>
+          </>
         ) : (
           !video.isImage && (
             <button

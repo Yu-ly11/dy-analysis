@@ -80,11 +80,49 @@ export function validateFullReport(
   const used = new Set<string>();
   const segments = input.segments.map((raw: any, index: number) => {
     if (!raw || typeof raw !== "object") throw new Error("结构段落格式错误。");
-    const windowRefs = Array.isArray(raw.frameRefs)
-      ? [
-          ...new Set((raw.frameRefs as any[]).map((v: any) => String(v))),
-        ].filter((id: string) => windowMap.has(id))
-      : [];
+    const candidateRefs = [
+      ...(Array.isArray(raw.frameRefs) ? raw.frameRefs : []),
+      ...(Array.isArray(raw.segmentRefs) ? raw.segmentRefs : []),
+      ...(Array.isArray(raw.windowRefs) ? raw.windowRefs : []),
+      ...(Array.isArray(raw.observationRefs) ? raw.observationRefs : []),
+      ...(Array.isArray(raw.windowIds) ? raw.windowIds : []),
+    ];
+    let windowRefs = [
+      ...new Set(candidateRefs.map((v: any) => String(v).trim())),
+    ].filter((id: string) => windowMap.has(id));
+
+    // 容错自愈：当模型漏填引用时，智能依据时间重叠或段落序列对齐观察段落，避免中断分析任务
+    if (!windowRefs.length && windows.length > 0) {
+      const segStart = Number(raw.start);
+      const segEnd = Number(raw.end);
+      if (
+        Number.isFinite(segStart) &&
+        Number.isFinite(segEnd) &&
+        segEnd >= segStart
+      ) {
+        const matched = windows.filter((w) => {
+          if (w.start != null && w.end != null) {
+            return segEnd > segStart
+              ? w.start < segEnd && w.end > segStart
+              : Math.max(segStart, w.start) <= Math.min(segEnd, w.end);
+          }
+          return false;
+        });
+        if (matched.length) {
+          windowRefs = matched.map((w) => w.id);
+        }
+      }
+      if (!windowRefs.length) {
+        const mappedIndex = Math.min(
+          Math.floor(
+            (index / Math.max(1, input.segments.length)) * windows.length,
+          ),
+          windows.length - 1,
+        );
+        windowRefs = [windows[mappedIndex].id];
+      }
+    }
+
     if (!windowRefs.length)
       throw new Error(`结构段落${index + 1}没有引用任何观察段落。`);
     const refSegments = windowRefs.map(

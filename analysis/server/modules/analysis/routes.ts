@@ -21,6 +21,8 @@ export async function analysisRoutes(
     | "latestTranscripts"
     | "retryJob"
     | "transcriptsForVideo"
+    | "deleteBatch"
+    | "deleteJob"
   >,
 ): Promise<boolean> {
   const { req, res, url, pathname, method } = request;
@@ -82,6 +84,9 @@ export async function analysisRoutes(
     if (!batch) throw fail("分析批次不存在", 404);
     return json(res, 200, batch);
   }
+  if (match && method === "DELETE") {
+    return json(res, 200, store.deleteBatch(match[1]));
+  }
   match = /^\/api\/jobs\/([^/]+)\/retry$/.exec(pathname);
   if (match && method === "POST") {
     await jsonBody(req);
@@ -92,6 +97,9 @@ export async function analysisRoutes(
     const job = store.getJob(match[1]);
     if (!job) throw fail("任务不存在", 404);
     return json(res, 200, job);
+  }
+  if (match && method === "DELETE") {
+    return json(res, 200, store.deleteJob(match[1]));
   }
   match = /^\/api\/analyses\/([^/]+)$/.exec(pathname);
   if (match && method === "GET") {

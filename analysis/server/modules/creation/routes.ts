@@ -20,11 +20,45 @@ export async function creationRoutes(
     | "getSetting"
     | "insertScriptVersion"
     | "scriptVersionsForProject"
+    | "getVideo"
+    | "analysesForVideo"
+    | "fullAnalysesForVideo"
+    | "transcriptsForVideo"
+    | "saveVideoScript"
+    | "scriptsForVideo"
+    | "deleteVideoScript"
   >,
 ): Promise<boolean> {
   const { req, res, url, pathname, method } = request;
   const { store, port, subscribers } = context;
   let match: RegExpExecArray | null;
+  match = /^\/api\/videos\/([^/]+)\/scripts$/.exec(pathname);
+  if (match && method === "GET") {
+    const items = store.scriptsForVideo(match[1]);
+    return json(res, 200, { ok: true, items, scripts: items });
+  }
+  match = /^\/api\/video-scripts\/([^/]+)$/.exec(pathname);
+  if (match && method === "DELETE") {
+    store.deleteVideoScript(match[1]);
+    return json(res, 200, { ok: true });
+  }
+  match = /^\/api\/videos\/([^/]+)\/remix-script$/.exec(pathname);
+  if (match && method === "POST") {
+    const body = requireRecord(await jsonBody(req));
+    const result = await context.services.remixVideoScript(
+      store,
+      match[1],
+      {
+        topic: typeof body.topic === "string" ? body.topic : "",
+        sellingPoints:
+          typeof body.sellingPoints === "string" ? body.sellingPoints : "",
+        tone: typeof body.tone === "string" ? body.tone : "",
+        targetAudience:
+          typeof body.targetAudience === "string" ? body.targetAudience : "",
+      },
+    );
+    return json(res, 200, { ok: true, result });
+  }
   match = /^\/api\/projects\/([^/]+)\/scripts$/.exec(pathname);
   if (match && method === "POST") {
     const body = requireRecord(await jsonBody(req));

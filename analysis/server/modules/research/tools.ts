@@ -270,7 +270,7 @@ export function createResearchTools(deps: ResearchToolDependencies) {
           confirmedOutline.briefId !== confirmedBrief.id
         )
           throw new Error(
-            "还没有已确认的创作要求或结构，请先等待 brief/outline 确认。",
+            "还没有已确认的创作要求或结构，请先等待并提示用户在界面确认已起草的 brief/outline 提案。",
           );
         const script = store.insertScriptVersion(
           projectId,
