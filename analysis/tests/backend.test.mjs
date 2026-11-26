@@ -179,14 +179,23 @@ test('单视频仿写分镜入库、回溯、删除及分析任务批次清理',
   assert.equal(store.scriptsForVideo('v-script-test').length, 1);
   assert.equal(store.getVideoScript(saved1.id), null);
 
-  // 5. 批次与任务清理
+  // 5. 批次与任务清理（含已完成并产出分析报告的任务：删批次后报告应保留）
   const batch = store.createAnalysis(['v-script-test']);
   assert.throws(() => store.deleteBatch(batch.batchId), /正在处理|排队/);
   const job = store.claimNextJob();
-  store.failJob(job.id, '测试错误', job.attempt);
+  store.completeJob(job.id, {
+    attempt: job.attempt,
+    model: 'fixture',
+    promptVersion: 'v1',
+    report: { headline: '测试钩子', evidence: [] },
+    artifacts: { windowSeconds: 5 },
+    usage: {},
+    durationMs: 100,
+  });
   store.deleteBatch(batch.batchId);
   assert.equal(store.getBatch(batch.batchId), null);
   assert.equal(store.getJob(job.id), null);
+  assert.equal(store.analysesForVideo('v-script-test').length, 1, '清理任务批次不应删除已生成的分析报告');
 });
 
 test('服务连接更新保留密钥、模型探测与用途绑定防呆', { timeout: 30000 }, async t => {

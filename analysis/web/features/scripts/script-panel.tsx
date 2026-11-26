@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
-import { date, modeLabel, useWorkbench } from "../../app/state";
+import { date, useWorkbench } from "../../app/state";
 import { api, errorText } from "../../shared/api";
 import { ErrorBanner } from "../../shared/components";
+import { Icon } from "../../shared/icons";
 import type { ProjectDetail, ScriptVersion } from "../../shared/types";
+
 export function ScriptPanel({ project }: { project: ProjectDetail }) {
   const { refresh, notify } = useWorkbench();
   const versions = project.scripts;
@@ -11,15 +13,30 @@ export function ScriptPanel({ project }: { project: ProjectDetail }) {
     versions.find((item) => item.id === selectedId) || versions[0];
   const [view, setView] = useState<"table" | "text">("table");
   const [draft, setDraft] = useState<Record<string, unknown>>({});
+  const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [patchNote, setPatchNote] = useState("");
   const [chosenScenes, setChosenScenes] = useState<string[]>([]);
+
+  // 仅当切换版本或尚未产生本地未保存修改时同步最新内容，避免被后台轮询覆盖编辑
   useEffect(() => {
-    if (selected) setDraft(JSON.parse(JSON.stringify(selected.content)));
+    if (selected && !dirty) {
+      setDraft(JSON.parse(JSON.stringify(selected.content)));
+      setChosenScenes([]);
+    }
+  }, [selected?.id, dirty]);
+
+  function handleSelectVersion(id: string) {
+    setSelectedId(id);
+    setDirty(false);
     setChosenScenes([]);
-  }, [selectedId, versions.length]);
+    const target = versions.find((item) => item.id === id);
+    if (target) setDraft(JSON.parse(JSON.stringify(target.content)));
+  }
+
   function updateScene(id: string, field: string, value: string) {
+    setDirty(true);
     setDraft((previous) => ({
       ...previous,
       scenes: ((previous.scenes as any[]) || []).map((scene: any) =>
@@ -27,6 +44,7 @@ export function ScriptPanel({ project }: { project: ProjectDetail }) {
       ),
     }));
   }
+
   async function saveNewVersion() {
     setBusy(true);
     setError("");
@@ -40,6 +58,7 @@ export function ScriptPanel({ project }: { project: ProjectDetail }) {
             `/api/projects/${encodeURIComponent(project.id)}/scripts`,
             { method: "POST", body: JSON.stringify({ content: draft }) },
           );
+      setDirty(false);
       setSelectedId(result.id);
       refresh();
       notify(`脚本已保存为 v${result.version}。`);
@@ -49,6 +68,7 @@ export function ScriptPanel({ project }: { project: ProjectDetail }) {
       setBusy(false);
     }
   }
+
   async function applyPatch() {
     if (!selected || !patchNote.trim()) return;
     setBusy(true);
@@ -65,6 +85,7 @@ export function ScriptPanel({ project }: { project: ProjectDetail }) {
           body: JSON.stringify({ sceneIds, patch: patchNote.trim() }),
         },
       );
+      setDirty(false);
       setSelectedId(result.id);
       setPatchNote("");
       refresh();
@@ -75,20 +96,66 @@ export function ScriptPanel({ project }: { project: ProjectDetail }) {
       setBusy(false);
     }
   }
+
   const scenes = (draft.scenes as any[]) || [];
   const fullText = scenes.map((scene) => scene.台词 || "").join("\n");
+
+  async function copyContent(mode: "spoken" | "full") {
+    const text =
+      mode === "spoken"
+        ? scenes
+            .map((scene) => String(scene.台词 || "").trim())
+            .filter(Boolean)
+            .join("\n")
+        : scenes
+            .map(
+              (scene) =>
+                `[${scene.id}]\n画面：${scene.画面 || ""}\n台词：${scene.台词 || ""}\n字幕：${scene.字幕 || ""}\n素材需求：${scene.素材需求 || ""}`,
+            )
+            .join("\n\n");
+    if (!text.trim()) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      notify(mode === "spoken" ? "已复制连续口播稿。" : "已复制完整分镜脚本。");
+    } catch {
+      notify("复制失败，请手动选中复制。");
+    }
+  }
+
   return (
     <div className="panel">
       <div className="panel-head">
         <h2>分镜脚本</h2>
         <div className="view-toggle">
+          {selected && (
+            <>
+              <button
+                type="button"
+                className="btn small quiet"
+                onClick={() => void copyContent("spoken")}
+              >
+                <Icon name="copy" />
+                复制口播
+              </button>
+              <button
+                type="button"
+                className="btn small quiet"
+                onClick={() => void copyContent("full")}
+              >
+                <Icon name="copy" />
+                复制分镜
+              </button>
+            </>
+          )}
           <button
+            type="button"
             className={`btn small ${view === "table" ? "primary" : ""}`}
             onClick={() => setView("table")}
           >
             分镜表格
           </button>
           <button
+            type="button"
             className={`btn small ${view === "text" ? "primary" : ""}`}
             onClick={() => setView("text")}
           >
@@ -103,18 +170,12 @@ export function ScriptPanel({ project }: { project: ProjectDetail }) {
             <select
               className="version-select"
               value={selected.id}
-              onChange={(event) => setSelectedId(event.target.value)}
+              onChange={(event) => handleSelectVersion(event.target.value)}
             >
               {versions.map((item) => (
                 <option key={item.id} value={item.id}>
                   v{item.version} ·{" "}
-                  {modeLabel(
-                    item.source === "user"
-                      ? "hook"
-                      : item.source === "patch"
-                        ? "full"
-                        : "transcript",
-                  ) === "开头分析"
+                  {item.source === "user"
                     ? "人工编辑"
                     : item.source === "patch"
                       ? "局部修改"
@@ -124,6 +185,7 @@ export function ScriptPanel({ project }: { project: ProjectDetail }) {
               ))}
             </select>
             <span className="field-help">
+              {dirty ? "有未保存修改 · " : ""}
               人工编辑会保存为新版本，历史不覆盖。
             </span>
           </div>
@@ -144,60 +206,62 @@ export function ScriptPanel({ project }: { project: ProjectDetail }) {
                         )
                       }
                     />
-                    {String(scene.id)}
+                    <span>镜头 {String(scene.id)}</span>
                   </label>
-                  <label>
-                    画面
-                    <textarea
-                      value={scene.画面 || ""}
-                      onChange={(event) =>
-                        updateScene(
-                          String(scene.id),
-                          "画面",
-                          event.target.value,
-                        )
-                      }
-                    />
-                  </label>
-                  <label>
-                    台词
-                    <textarea
-                      value={scene.台词 || ""}
-                      onChange={(event) =>
-                        updateScene(
-                          String(scene.id),
-                          "台词",
-                          event.target.value,
-                        )
-                      }
-                    />
-                  </label>
-                  <label>
-                    字幕
-                    <textarea
-                      value={scene.字幕 || ""}
-                      onChange={(event) =>
-                        updateScene(
-                          String(scene.id),
-                          "字幕",
-                          event.target.value,
-                        )
-                      }
-                    />
-                  </label>
-                  <label>
-                    素材需求
-                    <textarea
-                      value={scene.素材需求 || ""}
-                      onChange={(event) =>
-                        updateScene(
-                          String(scene.id),
-                          "素材需求",
-                          event.target.value,
-                        )
-                      }
-                    />
-                  </label>
+                  <div className="scene-fields-grid">
+                    <label>
+                      画面
+                      <textarea
+                        value={scene.画面 || ""}
+                        onChange={(event) =>
+                          updateScene(
+                            String(scene.id),
+                            "画面",
+                            event.target.value,
+                          )
+                        }
+                      />
+                    </label>
+                    <label>
+                      台词
+                      <textarea
+                        value={scene.台词 || ""}
+                        onChange={(event) =>
+                          updateScene(
+                            String(scene.id),
+                            "台词",
+                            event.target.value,
+                          )
+                        }
+                      />
+                    </label>
+                    <label>
+                      字幕
+                      <textarea
+                        value={scene.字幕 || ""}
+                        onChange={(event) =>
+                          updateScene(
+                            String(scene.id),
+                            "字幕",
+                            event.target.value,
+                          )
+                        }
+                      />
+                    </label>
+                    <label>
+                      素材需求
+                      <textarea
+                        value={scene.素材需求 || ""}
+                        onChange={(event) =>
+                          updateScene(
+                            String(scene.id),
+                            "素材需求",
+                            event.target.value,
+                          )
+                        }
+                      />
+                    </label>
+                  </div>
                   {scene.patch && (
                     <p className="warning-note">局部修改：{scene.patch.text}</p>
                   )}
@@ -209,12 +273,16 @@ export function ScriptPanel({ project }: { project: ProjectDetail }) {
               className="transcript-editor"
               value={fullText}
               onChange={(event) => {
+                setDirty(true);
                 const lines = event.target.value.split("\n");
                 setDraft((previous) => ({
                   ...previous,
                   scenes: scenes.map((scene: any, index: number) => ({
                     ...scene,
-                    台词: lines[index] ?? "",
+                    台词:
+                      index === scenes.length - 1
+                        ? lines.slice(index).join("\n")
+                        : (lines[index] ?? ""),
                   })),
                 }));
               }}
@@ -224,10 +292,11 @@ export function ScriptPanel({ project }: { project: ProjectDetail }) {
             <input
               className="patch-input"
               value={patchNote}
-              placeholder="局部修改说明（如：开头换一种表达，后面顺序保留）"
+              placeholder="局部修改说明（勾选镜头后输入，如：开头换一种表达）"
               onChange={(event) => setPatchNote(event.target.value)}
             />
             <button
+              type="button"
               className="btn"
               disabled={busy || !patchNote.trim()}
               onClick={() => void applyPatch()}
@@ -235,6 +304,7 @@ export function ScriptPanel({ project }: { project: ProjectDetail }) {
               按说明局部修改
             </button>
             <button
+              type="button"
               className="btn primary"
               disabled={busy}
               onClick={() => void saveNewVersion()}

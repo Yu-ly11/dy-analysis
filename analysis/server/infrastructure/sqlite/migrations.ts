@@ -14,7 +14,7 @@ export function migrateSchema(db: DatabaseSync) {
       CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,batch_id TEXT NOT NULL REFERENCES analysis_batches(id),video_id TEXT NOT NULL REFERENCES videos(id),status TEXT NOT NULL,stage TEXT NOT NULL,progress REAL NOT NULL DEFAULT 0,artifacts TEXT NOT NULL DEFAULT '{}',error TEXT,created_at INTEGER NOT NULL,started_at INTEGER,finished_at INTEGER,updated_at INTEGER NOT NULL,lease_until INTEGER,attempt INTEGER NOT NULL DEFAULT 0,analysis_id TEXT);
       CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status,created_at);
       CREATE INDEX IF NOT EXISTS jobs_video ON jobs(video_id,created_at);
-      CREATE TABLE IF NOT EXISTS analyses(id TEXT PRIMARY KEY,video_id TEXT NOT NULL REFERENCES videos(id),job_id TEXT NOT NULL UNIQUE REFERENCES jobs(id),version INTEGER NOT NULL,model TEXT NOT NULL,prompt_version TEXT NOT NULL,report TEXT NOT NULL,artifacts TEXT NOT NULL,usage TEXT NOT NULL,created_at INTEGER NOT NULL,duration_ms REAL NOT NULL DEFAULT 0,UNIQUE(video_id,version));
+      CREATE TABLE IF NOT EXISTS analyses(id TEXT PRIMARY KEY,video_id TEXT NOT NULL REFERENCES videos(id),job_id TEXT UNIQUE REFERENCES jobs(id) ON DELETE SET NULL,version INTEGER NOT NULL,model TEXT NOT NULL,prompt_version TEXT NOT NULL,report TEXT NOT NULL,artifacts TEXT NOT NULL,usage TEXT NOT NULL,created_at INTEGER NOT NULL,duration_ms REAL NOT NULL DEFAULT 0,UNIQUE(video_id,version));
       CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,type TEXT NOT NULL,payload TEXT NOT NULL,created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS media_requests(id TEXT PRIMARY KEY,video_id TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',record TEXT,error TEXT,created_at INTEGER NOT NULL,finished_at INTEGER);
       CREATE TABLE IF NOT EXISTS hidden_videos(video_id TEXT PRIMARY KEY REFERENCES videos(id),hidden_at INTEGER NOT NULL);
@@ -23,7 +23,7 @@ export function migrateSchema(db: DatabaseSync) {
       CREATE TABLE IF NOT EXISTS model_profiles(id TEXT PRIMARY KEY,connection_id TEXT NOT NULL REFERENCES service_connections(id) ON DELETE CASCADE,name TEXT NOT NULL,model TEXT NOT NULL,capabilities TEXT NOT NULL DEFAULT '[]',tested TEXT NOT NULL DEFAULT '[]',params TEXT NOT NULL DEFAULT '{}',created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS role_bindings(role TEXT PRIMARY KEY,kind TEXT NOT NULL DEFAULT 'api',profile_id TEXT,config TEXT NOT NULL DEFAULT '{}',updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS transcript_versions(id TEXT PRIMARY KEY,video_id TEXT NOT NULL REFERENCES videos(id),media_version TEXT,version INTEGER NOT NULL,source TEXT NOT NULL,parent_version_id TEXT,text TEXT NOT NULL,segments TEXT NOT NULL DEFAULT '[]',timing TEXT NOT NULL DEFAULT 'none',timing_source TEXT,language TEXT,provider_config_snapshot TEXT NOT NULL DEFAULT '{}',created_at INTEGER NOT NULL,edited_at INTEGER NOT NULL,UNIQUE(video_id,version));
-      CREATE TABLE IF NOT EXISTS full_video_analyses(id TEXT PRIMARY KEY,video_id TEXT NOT NULL REFERENCES videos(id),job_id TEXT NOT NULL UNIQUE REFERENCES jobs(id),version INTEGER NOT NULL,model TEXT NOT NULL,prompt_version TEXT NOT NULL,report TEXT NOT NULL,artifacts TEXT NOT NULL,usage TEXT NOT NULL,transcript_version_id TEXT,created_at INTEGER NOT NULL,duration_ms REAL NOT NULL DEFAULT 0,UNIQUE(video_id,version));
+      CREATE TABLE IF NOT EXISTS full_video_analyses(id TEXT PRIMARY KEY,video_id TEXT NOT NULL REFERENCES videos(id),job_id TEXT UNIQUE REFERENCES jobs(id) ON DELETE SET NULL,version INTEGER NOT NULL,model TEXT NOT NULL,prompt_version TEXT NOT NULL,report TEXT NOT NULL,artifacts TEXT NOT NULL,usage TEXT NOT NULL,transcript_version_id TEXT,created_at INTEGER NOT NULL,duration_ms REAL NOT NULL DEFAULT 0,UNIQUE(video_id,version));
       CREATE TABLE IF NOT EXISTS research_projects(id TEXT PRIMARY KEY,title TEXT NOT NULL,goal TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'active',created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS project_videos(project_id TEXT NOT NULL REFERENCES research_projects(id) ON DELETE CASCADE,video_id TEXT NOT NULL REFERENCES videos(id),added_at INTEGER NOT NULL,PRIMARY KEY(project_id,video_id));
       CREATE TABLE IF NOT EXISTS agent_runs(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES research_projects(id) ON DELETE CASCADE,status TEXT NOT NULL,plan TEXT NOT NULL DEFAULT '{}',system_version TEXT NOT NULL,user_template_version INTEGER,prompt_snapshot TEXT NOT NULL DEFAULT '{}',variables TEXT NOT NULL DEFAULT '{}',error TEXT,rounds INTEGER NOT NULL DEFAULT 0,attempt INTEGER NOT NULL DEFAULT 0,lease_until INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,finished_at INTEGER);
@@ -60,4 +60,50 @@ export function migrateSchema(db: DatabaseSync) {
   const sourceColumns = db.prepare("PRAGMA table_info(sources)").all() as any[];
   if (!sourceColumns.some((column) => column.name === "last_sync"))
     db.exec("ALTER TABLE sources ADD COLUMN last_sync INTEGER");
+
+  // 迁移旧库中 analyses / full_video_analyses 对 jobs(id) 的强外键，改为 ON DELETE SET NULL，
+  // 确保清理历史分析任务/批次时不会报外键失败，并完整保留已生成的分析报告。
+  const analysesSchema = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='analyses'")
+    .get() as { sql?: string } | undefined;
+  const fullAnalysesSchema = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='full_video_analyses'")
+    .get() as { sql?: string } | undefined;
+
+  const needsAnalysesMigration =
+    analysesSchema?.sql && !/ON DELETE SET NULL/i.test(analysesSchema.sql);
+  const needsFullMigration =
+    fullAnalysesSchema?.sql &&
+    !/ON DELETE SET NULL/i.test(fullAnalysesSchema.sql);
+
+  if (needsAnalysesMigration || needsFullMigration) {
+    db.exec("PRAGMA foreign_keys=OFF;");
+    try {
+      db.exec("BEGIN;");
+      if (needsAnalysesMigration) {
+        db.exec(`
+          CREATE TABLE analyses_migrated(id TEXT PRIMARY KEY,video_id TEXT NOT NULL REFERENCES videos(id),job_id TEXT UNIQUE REFERENCES jobs(id) ON DELETE SET NULL,version INTEGER NOT NULL,model TEXT NOT NULL,prompt_version TEXT NOT NULL,report TEXT NOT NULL,artifacts TEXT NOT NULL,usage TEXT NOT NULL,created_at INTEGER NOT NULL,duration_ms REAL NOT NULL DEFAULT 0,UNIQUE(video_id,version));
+          INSERT INTO analyses_migrated SELECT id,video_id,job_id,version,model,prompt_version,report,artifacts,usage,created_at,duration_ms FROM analyses;
+          DROP TABLE analyses;
+          ALTER TABLE analyses_migrated RENAME TO analyses;
+        `);
+      }
+      if (needsFullMigration) {
+        db.exec(`
+          CREATE TABLE full_video_analyses_migrated(id TEXT PRIMARY KEY,video_id TEXT NOT NULL REFERENCES videos(id),job_id TEXT UNIQUE REFERENCES jobs(id) ON DELETE SET NULL,version INTEGER NOT NULL,model TEXT NOT NULL,prompt_version TEXT NOT NULL,report TEXT NOT NULL,artifacts TEXT NOT NULL,usage TEXT NOT NULL,transcript_version_id TEXT,created_at INTEGER NOT NULL,duration_ms REAL NOT NULL DEFAULT 0,UNIQUE(video_id,version));
+          INSERT INTO full_video_analyses_migrated SELECT id,video_id,job_id,version,model,prompt_version,report,artifacts,usage,transcript_version_id,created_at,duration_ms FROM full_video_analyses;
+          DROP TABLE full_video_analyses;
+          ALTER TABLE full_video_analyses_migrated RENAME TO full_video_analyses;
+        `);
+      }
+      db.exec("COMMIT;");
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK;");
+      } catch {}
+      throw error;
+    } finally {
+      db.exec("PRAGMA foreign_keys=ON;");
+    }
+  }
 }

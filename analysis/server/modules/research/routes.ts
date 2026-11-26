@@ -84,6 +84,8 @@ export async function researchRoutes(
   if (match && method === "POST") {
     const project = store.getProject(match[1]);
     if (!project) throw fail("研究项目不存在", 404);
+    if (!store.projectMaterials(match[1]).length)
+      throw fail("当前项目还没有视频素材，请先加入至少一条视频后再启动 Agent。", 400);
     const body = requireRecord(await jsonBody(req));
     const goal =
       typeof body.goal === "string" && body.goal.trim()

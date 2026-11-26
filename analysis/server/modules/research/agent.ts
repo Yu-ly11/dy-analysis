@@ -27,11 +27,27 @@ export function createAgentRunner(
     signal: AbortSignal,
     sleep: (ms: number) => Promise<void>,
   ) {
-    const stop = () =>
-      signal.aborted || store.getRun(runId)?.status === "cancelled";
     const run = store.getRun(runId);
     if (!run || run.status !== "running") return;
+    const currentAttempt = run.attempt;
+    const stop = () => {
+      if (signal.aborted) return true;
+      const latest = store.getRun(runId);
+      return (
+        !latest ||
+        latest.status !== "running" ||
+        latest.attempt !== currentAttempt
+      );
+    };
     const config = configForRole(store);
+    // 监听数据库取消/状态变更，立即中止正在进行的模型请求或任务等待
+    const runAbort = new AbortController();
+    const onParentAbort = () => runAbort.abort();
+    if (signal.aborted) runAbort.abort();
+    else signal.addEventListener("abort", onParentAbort, { once: true });
+    const cancelWatcher = setInterval(() => {
+      if (stop()) runAbort.abort();
+    }, 150);
     const heartbeat = setInterval(() => {
       if (!stop()) store.updateRun(runId, { leaseUntil: Date.now() + 120000 });
     }, 15000);
@@ -95,7 +111,8 @@ export function createAgentRunner(
           role: "user",
           content: promptInstruction,
         });
-        const answer = await completion(config, chat, 4096, signal);
+        const answer = await completion(config, chat, 4096, runAbort.signal);
+        if (stop()) return;
         const parsed = answer.result;
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
           throw new Error("Agent 输出不是 JSON 对象。");
@@ -135,6 +152,7 @@ export function createAgentRunner(
             ? parsed.waitingFor
             : null;
         if (tool) {
+          if (stop()) return;
           const args =
             tool.args && typeof tool.args === "object" ? tool.args : {};
           const callId = store.addToolCall(runId, {
@@ -227,6 +245,7 @@ export function createAgentRunner(
         store.updateRun(runId, { status: "completed", rounds, error: null });
         return;
       }
+      if (stop()) return;
       store.updateRun(runId, {
         status: rounds >= MAX_TOOL_ROUNDS ? "partial" : "failed",
         error:
@@ -245,6 +264,8 @@ export function createAgentRunner(
               : "Agent 执行失败。",
         });
     } finally {
+      clearInterval(cancelWatcher);
+      signal.removeEventListener("abort", onParentAbort);
       clearInterval(heartbeat);
     }
   }

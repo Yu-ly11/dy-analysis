@@ -19,6 +19,8 @@ import { ScriptPanel } from "../scripts/script-panel";
 import { ChatColumn } from "./chat-panel";
 import { ComparisonPanel } from "./comparison-panel";
 import { MaterialsPanel } from "./materials-panel";
+import { ProposalContentView } from "./messages";
+
 function ProjectRow({
   project,
   isSelected,
@@ -69,6 +71,7 @@ export function Projects() {
   const { data, error, loading } = useResource<{ items: ResearchProject[] }>(
     "/api/projects",
   );
+  const [createOpen, setCreateOpen] = useState(false);
   const [title, setTitle] = useState("");
   const [goal, setGoal] = useState("");
   const [busy, setBusy] = useState(false);
@@ -80,6 +83,7 @@ export function Projects() {
   const projects = data?.items || [];
   const isAllSelected =
     projects.length > 0 && projects.every((p) => selectedIds.includes(p.id));
+  const showCreatePanel = createOpen || (!loading && projects.length === 0);
 
   function toggleSelectAll() {
     if (isAllSelected) {
@@ -115,6 +119,7 @@ export function Projects() {
       setDeleting(false);
     }
   }
+
   async function create() {
     setBusy(true);
     setActionError("");
@@ -125,6 +130,7 @@ export function Projects() {
       });
       setTitle("");
       setGoal("");
+      setCreateOpen(false);
       refresh();
       notify("研究项目已创建。");
       go(`project/${encodeURIComponent(project.id)}`);
@@ -134,6 +140,7 @@ export function Projects() {
       setBusy(false);
     }
   }
+
   return (
     <>
       <div className="page-heading">
@@ -144,39 +151,66 @@ export function Projects() {
             检查资料、调用工具、比较多条视频并协助创作脚本。
           </p>
         </div>
+        {projects.length > 0 && (
+          <div className="heading-actions">
+            <button
+              type="button"
+              className={`btn ${createOpen ? "" : "primary"}`}
+              onClick={() => setCreateOpen((open) => !open)}
+            >
+              <Icon name={createOpen ? "close" : "agent"} />
+              <span>{createOpen ? "收起新建" : "+ 新建研究项目"}</span>
+            </button>
+          </div>
+        )}
       </div>
-      <div className="project-create settings-panel">
-        <h2>新建研究项目</h2>
-        <ErrorBanner error={actionError} />
-        <label className="form-field">
-          <span>标题</span>
-          <input
-            value={title}
-            maxLength={200}
-            placeholder="例如：美妆工具口播研究"
-            onChange={(event) => setTitle(event.target.value)}
-          />
-        </label>
-        <label className="form-field">
-          <span>研究目标</span>
-          <textarea
-            value={goal}
-            maxLength={4000}
-            placeholder="例如：比较这些视频如何介绍美妆工具，并帮我做一条面向新手的口播脚本。"
-            onChange={(event) => setGoal(event.target.value)}
-          />
-        </label>
-        <div className="form-actions">
-          <button
-            className="btn primary"
-            disabled={busy || !title.trim()}
-            onClick={() => void create()}
-          >
-            <Icon name="agent" />
-            创建项目
-          </button>
+
+      {showCreatePanel && (
+        <div className="project-create settings-panel">
+          <h2>新建研究项目</h2>
+          <ErrorBanner error={actionError} />
+          <label className="form-field">
+            <span>标题</span>
+            <input
+              value={title}
+              maxLength={200}
+              placeholder="例如：美妆工具口播研究"
+              onChange={(event) => setTitle(event.target.value)}
+            />
+          </label>
+          <label className="form-field">
+            <span>研究目标</span>
+            <textarea
+              value={goal}
+              maxLength={4000}
+              placeholder="例如：比较这些视频如何介绍美妆工具，并帮我做一条面向新手的口播脚本。"
+              onChange={(event) => setGoal(event.target.value)}
+            />
+          </label>
+          <div className="form-actions">
+            {projects.length > 0 && (
+              <button
+                type="button"
+                className="btn"
+                disabled={busy}
+                onClick={() => setCreateOpen(false)}
+              >
+                取消
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn primary"
+              disabled={busy || !title.trim()}
+              onClick={() => void create()}
+            >
+              <Icon name="agent" />
+              {busy ? "创建中…" : "创建项目"}
+            </button>
+          </div>
         </div>
-      </div>
+      )}
+
       <ErrorBanner error={error} />
       {loading && !data ? (
         <Loading />
@@ -230,10 +264,12 @@ export function Projects() {
             </button>
           </div>
           <p className="dialog-body-text">
-            确定要彻底批量删除选中的 <strong>{selectedIds.length}</strong> 个研究项目吗？
+            确定要彻底批量删除选中的 <strong>{selectedIds.length}</strong>{" "}
+            个研究项目吗？
           </p>
           <p className="field-help">
-            所选项目内的 Agent 对话记录、比较分析与生成脚本将被一并移除，关联视频素材仍保留在视频库中。
+            所选项目内的 Agent
+            对话记录、比较分析与生成脚本将被一并移除，关联视频素材仍保留在视频库中。
           </p>
           <div className="dialog-actions">
             <button
@@ -248,7 +284,9 @@ export function Projects() {
               disabled={deleting}
               onClick={() => void handleBatchDelete()}
             >
-              {deleting ? "正在批量删除..." : `彻底批量删除 (${selectedIds.length})`}
+              {deleting
+                ? "正在批量删除..."
+                : `彻底批量删除 (${selectedIds.length})`}
             </button>
           </div>
         </dialog>
@@ -289,12 +327,49 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
   const { data, error, loading } = useResource<ProjectDetail>(
     `/api/projects/${encodeURIComponent(projectId)}`,
   );
-  const [tab, setTab] = useState<"materials" | "comparisons" | "scripts">(
-    "materials",
-  );
-  const { refresh, notify } = useWorkbench();
+  const [tab, setTab] = useState<
+    "materials" | "planning" | "comparisons" | "scripts"
+  >("materials");
+  const { refresh, notify, streamReady } = useWorkbench();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+
+  // 编辑项目标题与研究目标弹窗
+  const [editOpen, setEditOpen] = useState(false);
+  const [editTitle, setEditTitle] = useState("");
+  const [editGoal, setEditGoal] = useState("");
+  const [editError, setEditError] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  function openEditDialog() {
+    if (!data) return;
+    setEditTitle(data.title);
+    setEditGoal(data.goal || "");
+    setEditError("");
+    setEditOpen(true);
+  }
+
+  async function saveEdit() {
+    if (!editTitle.trim() || savingEdit) return;
+    setSavingEdit(true);
+    setEditError("");
+    try {
+      await api(`/api/projects/${encodeURIComponent(projectId)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          title: editTitle.trim(),
+          goal: editGoal.trim(),
+        }),
+      });
+      setEditOpen(false);
+      refresh();
+      notify("项目信息已更新。");
+    } catch (err) {
+      setEditError(errorText(err));
+    } finally {
+      setSavingEdit(false);
+    }
+  }
 
   async function handleDeleteDetail() {
     setDeleting(true);
@@ -311,18 +386,26 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
       setDeleting(false);
     }
   }
+
   const runDetail = useResource<AgentRunDetail>(
     data?.run ? `/api/runs/${encodeURIComponent(data.run.id)}` : null,
   );
+
+  // 仅在 SSE 断开时启用降级轮询，避免正常连接下无谓全量刷新
   useEffect(() => {
     if (
+      streamReady ||
       !data?.run ||
       !["queued", "running", "waiting_for_input"].includes(data.run.status)
     )
       return;
-    const timer = setInterval(refresh, 2000);
+    const timer = setInterval(refresh, 2500);
     return () => clearInterval(timer);
-  }, [data?.run?.status, data?.run?.id, refresh]);
+  }, [data?.run?.status, data?.run?.id, streamReady, refresh]);
+
+  const planningCount =
+    (data?.briefs.length || 0) + (data?.outlines.length || 0);
+
   return (
     <>
       <button className="back-button" onClick={() => goBack("projects")}>
@@ -342,18 +425,19 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
               </>
             )}
           </div>
-          <p className="page-description">{data?.goal}</p>
+          <p className="page-description">
+            {data?.goal || "尚未填写研究目标，点击右上角「编辑目标」即可补充。"}
+          </p>
         </div>
         <div className="heading-actions">
-          <button className="btn" onClick={() => setTab("scripts")}>
-            <Icon name="script" />
-            查看脚本
-          </button>
-          <button className="btn" onClick={() => setTab("comparisons")}>
-            <Icon name="compare" />
-            比较报告
-          </button>
+          {data && (
+            <button type="button" className="btn" onClick={openEditDialog}>
+              <Icon name="edit" />
+              编辑目标
+            </button>
+          )}
           <button
+            type="button"
             className="btn danger"
             onClick={() => setConfirmDelete(true)}
             title="彻底删除此研究项目"
@@ -374,17 +458,33 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
         </Empty>
       ) : (
         <div className="project-layout">
-          <ChatColumn project={data} run={runDetail.data || null} />
+          <ChatColumn
+            project={data}
+            run={runDetail.data || null}
+            onEditGoal={openEditDialog}
+          />
           <section className="project-panels">
             <div className="toolbar">
               <div className="status-tabs">
                 <button
+                  type="button"
                   className={`status-tab ${tab === "materials" ? "active" : ""}`}
                   onClick={() => setTab("materials")}
                 >
                   素材
                 </button>
                 <button
+                  type="button"
+                  className={`status-tab ${tab === "planning" ? "active" : ""}`}
+                  onClick={() => setTab("planning")}
+                >
+                  创作规划
+                  {planningCount > 0 && (
+                    <span className="tab-number">{planningCount}</span>
+                  )}
+                </button>
+                <button
+                  type="button"
                   className={`status-tab ${tab === "comparisons" ? "active" : ""}`}
                   onClick={() => setTab("comparisons")}
                 >
@@ -396,6 +496,7 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
                   )}
                 </button>
                 <button
+                  type="button"
                   className={`status-tab ${tab === "scripts" ? "active" : ""}`}
                   onClick={() => setTab("scripts")}
                 >
@@ -408,66 +509,161 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
             </div>
             {tab === "materials" ? (
               <MaterialsPanel project={data} />
+            ) : tab === "planning" ? (
+              <div className="panel">
+                <div className="panel-head">
+                  <h2>创作规划（Brief 与内容结构）</h2>
+                </div>
+                {!data.briefs.length && !data.outlines.length ? (
+                  <p className="field-help">
+                    还没有创作要求或内容结构。在左侧启动 Agent
+                    后，会先梳理 Brief 与内容结构供你确认。
+                  </p>
+                ) : (
+                  <div className="planning-sections">
+                    {!!data.briefs.length && (
+                      <div className="planning-group">
+                        <h3 className="planning-group-title">
+                          创作要求 Brief
+                        </h3>
+                        {data.briefs.map((brief) => (
+                          <details
+                            key={brief.id}
+                            className="comparison-card"
+                            open={brief.status !== "superseded"}
+                          >
+                            <summary>
+                              <strong>v{brief.version}</strong>
+                              <span
+                                className={`subtle-tag ${brief.status === "confirmed" ? "done" : ""}`}
+                              >
+                                {brief.status === "confirmed"
+                                  ? "已确认"
+                                  : brief.status === "proposed"
+                                    ? "待确认"
+                                    : "已替代"}
+                              </span>
+                            </summary>
+                            <div className="planning-card-body">
+                              <ProposalContentView data={brief.content} />
+                            </div>
+                          </details>
+                        ))}
+                      </div>
+                    )}
+                    {!!data.outlines.length && (
+                      <div className="planning-group">
+                        <h3 className="planning-group-title">
+                          内容结构 Outline
+                        </h3>
+                        {data.outlines.map((outline) => (
+                          <details
+                            key={outline.id}
+                            className="comparison-card"
+                            open={outline.status !== "superseded"}
+                          >
+                            <summary>
+                              <strong>v{outline.version}</strong>
+                              <span
+                                className={`subtle-tag ${outline.status === "confirmed" ? "done" : ""}`}
+                              >
+                                {outline.status === "confirmed"
+                                  ? "已确认"
+                                  : outline.status === "proposed"
+                                    ? "待确认"
+                                    : "已替代"}
+                              </span>
+                            </summary>
+                            <div className="planning-card-body">
+                              <ProposalContentView data={outline.content} />
+                            </div>
+                          </details>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             ) : tab === "comparisons" ? (
               <ComparisonPanel project={data} />
             ) : (
               <ScriptPanel project={data} />
             )}
-            {!!data.briefs.length && (
-              <div className="panel">
-                <div className="panel-head">
-                  <h2>创作要求 Brief</h2>
-                </div>
-                {data.briefs.map((brief) => (
-                  <details key={brief.id} className="comparison-card">
-                    <summary>
-                      <strong>v{brief.version}</strong>
-                      <span
-                        className={`subtle-tag ${brief.status === "confirmed" ? "done" : ""}`}
-                      >
-                        {brief.status === "confirmed"
-                          ? "已确认"
-                          : brief.status === "proposed"
-                            ? "待确认"
-                            : "已废弃"}
-                      </span>
-                    </summary>
-                    <pre className="json-view">
-                      {JSON.stringify(brief.content, null, 1)}
-                    </pre>
-                  </details>
-                ))}
-              </div>
-            )}
-            {!!data.outlines.length && (
-              <div className="panel">
-                <div className="panel-head">
-                  <h2>内容结构 Outline</h2>
-                </div>
-                {data.outlines.map((outline) => (
-                  <details key={outline.id} className="comparison-card">
-                    <summary>
-                      <strong>v{outline.version}</strong>
-                      <span
-                        className={`subtle-tag ${outline.status === "confirmed" ? "done" : ""}`}
-                      >
-                        {outline.status === "confirmed"
-                          ? "已确认"
-                          : outline.status === "proposed"
-                            ? "待确认"
-                            : "已废弃"}
-                      </span>
-                    </summary>
-                    <pre className="json-view">
-                      {JSON.stringify(outline.content, null, 1)}
-                    </pre>
-                  </details>
-                ))}
-              </div>
-            )}
           </section>
         </div>
       )}
+
+      {/* 编辑项目标题与研究目标弹窗 */}
+      {editOpen && data && (
+        <dialog
+          className="dialog"
+          open
+          onCancel={() => {
+            if (!savingEdit) setEditOpen(false);
+          }}
+        >
+          <div className="dialog-head">
+            <h2>编辑研究项目</h2>
+            <button
+              type="button"
+              className="icon-button"
+              disabled={savingEdit}
+              onClick={() => setEditOpen(false)}
+              aria-label="关闭"
+            >
+              <Icon name="close" />
+            </button>
+          </div>
+          <ErrorBanner error={editError} />
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void saveEdit();
+            }}
+          >
+            <label className="form-field">
+              <span>项目标题</span>
+              <input
+                value={editTitle}
+                maxLength={200}
+                autoFocus
+                disabled={savingEdit}
+                onChange={(event) => setEditTitle(event.target.value)}
+              />
+            </label>
+            <label className="form-field">
+              <span>研究目标</span>
+              <textarea
+                className="dialog-textarea"
+                rows={4}
+                value={editGoal}
+                maxLength={4000}
+                disabled={savingEdit}
+                placeholder="例如：比较这些视频的开头钩子与产品展示节奏，生成一条面向新手的口播脚本。"
+                onChange={(event) => setEditGoal(event.target.value)}
+              />
+            </label>
+            <div className="dialog-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={savingEdit}
+                onClick={() => setEditOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="btn primary"
+                disabled={savingEdit || !editTitle.trim()}
+              >
+                {savingEdit ? "保存中…" : "保存修改"}
+              </button>
+            </div>
+          </form>
+        </dialog>
+      )}
+
       {confirmDelete && data && (
         <dialog
           className="confirm-dialog"
@@ -488,7 +684,8 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
             确定要彻底删除研究项目 <strong>“{data.title}”</strong> 吗？
           </p>
           <p className="field-help">
-            该项目的 Agent 对话记录、比较分析与生成脚本将被一并移除，关联素材仍保留在视频库中。
+            该项目的 Agent
+            对话记录、比较分析与生成脚本将被一并移除，关联素材仍保留在视频库中。
           </p>
           <div className="dialog-actions">
             <button

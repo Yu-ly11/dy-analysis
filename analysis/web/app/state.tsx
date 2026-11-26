@@ -275,5 +275,5 @@ export const runStatusLabel = (status: string) =>
     completed: "已完成",
     partial: "部分完成",
     failed: "失败",
-    cancelled: "已停止",
+    cancelled: "已暂停",
   })[status] || status;

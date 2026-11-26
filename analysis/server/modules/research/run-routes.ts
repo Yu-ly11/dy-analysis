@@ -122,6 +122,19 @@ export async function runsRoutes(
       store.updateRun(match[1], { status: "cancelled" });
     return json(res, 200, store.getRun(match[1]));
   }
+  match = /^\/api\/runs\/([^/]+)\/resume$/.exec(pathname);
+  if (match && method === "POST") {
+    const body = await jsonBody(req).catch(() => ({}));
+    const message =
+      body &&
+      typeof body === "object" &&
+      !Array.isArray(body) &&
+      typeof (body as Record<string, unknown>).content === "string"
+        ? String((body as Record<string, unknown>).content).trim().slice(0, 6000)
+        : undefined;
+    resumeRun(store, match[1], message || undefined);
+    return json(res, 200, store.getRun(match[1]));
+  }
   match = /^\/api\/runs\/([^/]+)$/.exec(pathname);
   if (match && method === "GET") {
     const run = store.getRun(match[1]);

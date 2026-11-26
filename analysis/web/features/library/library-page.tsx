@@ -2,8 +2,11 @@ import { useEffect, useState } from "react";
 import { go, useResource, useWorkbench } from "../../app/state";
 import { api, errorText } from "../../shared/api";
 import { ErrorBanner, Preview } from "../../shared/components";
-import type { Page, Video } from "../../shared/types";
-import { AddProjectDialog } from "./components/add-project-dialog";
+import type { Page, ResearchProject, Video } from "../../shared/types";
+import {
+  AddProjectDialog,
+  type AddProjectMode,
+} from "./components/add-project-dialog";
 import { LibraryFooter } from "./components/library-footer";
 import { LibraryHeader } from "./components/library-header";
 import { LibraryHero, type StatusFilterItem } from "./components/library-hero";
@@ -36,7 +39,11 @@ export function Library() {
 
   // 加入项目弹窗状态
   const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const [addProjectMode, setAddProjectMode] =
+    useState<AddProjectMode>("existing");
   const [projectId, setProjectId] = useState("");
+  const [newProjectTitle, setNewProjectTitle] = useState("");
+  const [newProjectGoal, setNewProjectGoal] = useState("");
   const [projectsError, setProjectsError] = useState("");
 
   // 防抖处理搜索关键字（220ms 缓冲，避免频繁请求）
@@ -210,22 +217,82 @@ export function Library() {
     }
   }
 
-  // 业务动作：批量加入到指定研究项目
+  // 打开加入研究项目弹窗：若暂无研究项目则自动默认进入新建项目模式
+  function openAddProjectDialog() {
+    const projectList = projects.data?.items || [];
+    setProjectsError("");
+    setAddProjectMode(projectList.length > 0 ? "existing" : "create");
+    setAddProjectOpen(true);
+  }
+
+  function closeAddProjectDialog() {
+    if (submitting) return;
+    setAddProjectOpen(false);
+    setProjectsError("");
+  }
+
+  // 业务动作：批量加入到已有研究项目，或新建研究项目并一步加入
   async function addToProject() {
-    if (!projectId) return;
+    if (submitting || !selected.size) return;
+    const projectList = projects.data?.items || [];
+    const effectiveMode: AddProjectMode =
+      projectList.length > 0 ? addProjectMode : "create";
+    const videoIds = [...selected];
 
     setSubmitting(true);
     setProjectsError("");
     try {
-      await api(`/api/projects/${encodeURIComponent(projectId)}/materials`, {
-        method: "POST",
-        body: JSON.stringify({ videoIds: [...selected] }),
-      });
+      let targetProjectId = projectId;
+      let createdProject: ResearchProject | undefined;
+
+      if (effectiveMode === "create") {
+        const title = newProjectTitle.trim();
+        if (!title) return;
+        createdProject = await api<ResearchProject>("/api/projects", {
+          method: "POST",
+          body: JSON.stringify({ title, goal: newProjectGoal.trim() }),
+        });
+        targetProjectId = createdProject.id;
+      }
+
+      if (!targetProjectId) return;
+
+      try {
+        await api(
+          `/api/projects/${encodeURIComponent(targetProjectId)}/materials`,
+          {
+            method: "POST",
+            body: JSON.stringify({ videoIds }),
+          },
+        );
+      } catch (err) {
+        // 若新建项目已成功但加入素材失败，切换到刚创建的项目以便重试，避免重复创建
+        if (createdProject) {
+          refresh();
+          setProjectId(createdProject.id);
+          setAddProjectMode("existing");
+          setNewProjectTitle("");
+          setNewProjectGoal("");
+          setProjectsError(
+            `项目“${createdProject.title}”已创建，但加入素材失败：${errorText(err)}`,
+          );
+          return;
+        }
+        throw err;
+      }
+
       setSelected(new Set());
+      setNewProjectTitle("");
+      setNewProjectGoal("");
+      setProjectId("");
       setAddProjectOpen(false);
       refresh();
-      notify("已成功加入研究项目。");
-      go(`project/${encodeURIComponent(projectId)}`);
+      notify(
+        createdProject
+          ? `已创建研究项目“${createdProject.title}”并加入 ${videoIds.length} 条素材。`
+          : "已成功加入研究项目。",
+      );
+      go(`project/${encodeURIComponent(targetProjectId)}`);
     } catch (err) {
       setProjectsError(errorText(err));
     } finally {
@@ -373,7 +440,7 @@ export function Library() {
         onPermanentlyDelete={() => void permanentlyDelete()}
         onExtractTranscripts={() => void extractTranscripts([...selected])}
         onAnalyzeFull={() => void analyzeFull([...selected])}
-        onOpenAddProject={() => setAddProjectOpen(true)}
+        onOpenAddProject={openAddProjectDialog}
         onAnalyze={() => void analyze([...selected])}
       />
 
@@ -382,11 +449,20 @@ export function Library() {
         open={addProjectOpen}
         selectedCount={selected.size}
         projects={projects.data?.items || []}
+        mode={addProjectMode}
         projectId={projectId}
+        newTitle={newProjectTitle}
+        newGoal={newProjectGoal}
         projectsError={projectsError}
         submitting={submitting}
-        onClose={() => setAddProjectOpen(false)}
+        onClose={closeAddProjectDialog}
+        onModeChange={(nextMode) => {
+          setAddProjectMode(nextMode);
+          setProjectsError("");
+        }}
         onSelectProject={setProjectId}
+        onNewTitleChange={setNewProjectTitle}
+        onNewGoalChange={setNewProjectGoal}
         onSubmit={() => void addToProject()}
       />
 

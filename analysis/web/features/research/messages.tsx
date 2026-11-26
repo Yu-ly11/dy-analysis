@@ -246,10 +246,12 @@ export function MessageBubble({
 
 export function ProposalConfirm({
   run,
+  busy = false,
   onConfirm,
   onReject,
 }: {
   run: AgentRunDetail;
+  busy?: boolean;
   onConfirm: (type: string, id: string, accepted: boolean) => void;
   onReject: (type: string, id: string, accepted: boolean) => void;
 }) {
@@ -286,6 +288,7 @@ export function ProposalConfirm({
       <div className="proposal-actions">
         <button
           className="btn"
+          disabled={busy}
           onClick={() =>
             onReject(content.proposalType!, content.proposalId!, false)
           }
@@ -294,11 +297,12 @@ export function ProposalConfirm({
         </button>
         <button
           className="btn primary"
+          disabled={busy}
           onClick={() =>
             onConfirm(content.proposalType!, content.proposalId!, true)
           }
         >
-          确认提案
+          {busy ? "提交中…" : "确认提案"}
         </button>
       </div>
     </div>

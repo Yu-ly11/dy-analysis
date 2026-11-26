@@ -202,17 +202,24 @@ export function createWorkbenchServer(options: ServerOptions = {}) {
         res.end();
         return;
       }
+      const rawMessage = String(error?.message || "未知错误");
+      const friendlyDetail = /FOREIGN KEY constraint failed/i.test(rawMessage)
+        ? "操作未完成：该记录仍被其他数据引用，无法直接删除。"
+        : /database is locked|SQLITE_BUSY/i.test(rawMessage)
+          ? "本机数据库正忙，请稍后重试。"
+          : /UNIQUE constraint failed/i.test(rawMessage)
+            ? "记录已存在，请勿重复提交。"
+            : rawMessage;
       const status = error.status || (error instanceof URIError ? 400 : 500);
       json(res, status, {
         error: redact(
-          status < 500 ? error.message : "服务处理失败，请检查本机日志后重试",
+          status < 500
+            ? friendlyDetail
+            : "服务处理失败，请查看提示信息或稍后重试",
         ),
         ...(status >= 500
           ? {
-              detail: redact(String(error.message || "未知错误")).slice(
-                0,
-                1000,
-              ),
+              detail: redact(friendlyDetail).slice(0, 1000),
             }
           : {}),
       });
