@@ -194,3 +194,47 @@ test('status does not reveal pairing token and web content cannot reconfigure co
   assert.equal((await controller.getStatus()).enabled, true);
   controller.dispose();
 });
+
+test('deleting first 100 pending records does not starve remaining outbox entries and cleared records re-sync when re-collected', async () => {
+  const videos = {};
+  for (let i = 1; i <= 120; i++) videos[String(i)] = video(i, { aweme_id: String(i) });
+  const mock = mockChrome({ dy_videos: videos });
+  const network = transport();
+  const controller = installWorkbenchSync({ chrome: mock.chrome, fetch: network.fetch });
+  await controller.ready; await configure(controller);
+  // 模拟第一轮发出之前，前 105 条已被用户删除，仅保留 106..120
+  const remaining = {};
+  for (let i = 106; i <= 120; i++) remaining[String(i)] = videos[String(i)];
+  await mock.chrome.storage.local.set({ dy_videos: remaining });
+  await settle(controller);
+  const finalStatus = await controller.flush(true);
+  assert.equal(finalStatus.syncing, false);
+  assert.equal(finalStatus.pending, 0);
+  const syncedIds = network.calls.filter(c => c.path === '/api/sync').flatMap(c => c.body.changes.map(x => x.id));
+  for (let i = 106; i <= 120; i++) assert.ok(syncedIds.includes(String(i)), `missing synced id ${i}`);
+
+  // 删掉后再重采相同内容，不能因旧指纹跳过
+  await mock.chrome.storage.local.set({ dy_videos: {} });
+  await settle(controller);
+  await mock.chrome.storage.local.set({ dy_videos: { '106': videos['106'] } });
+  await settle(controller);
+  assert.equal((await controller.getStatus()).pending, 1);
+  controller.dispose();
+});
+
+test('disabling sync increments generation so in-flight flush does not schedule alarms or lease requests', async () => {
+  const entered = defer(); const release = defer();
+  const mock = mockChrome({ dy_videos: { 123: video(10) } });
+  const network = transport(async call => {
+    if (call.path === '/api/sync') { entered.resolve(); await release.promise; }
+  });
+  const controller = installWorkbenchSync({ chrome: mock.chrome, fetch: network.fetch, refreshVideo: async () => video() });
+  await controller.ready; await configure(controller);
+  await entered.promise;
+  await controller.saveConfig({ enabled: false });
+  release.resolve();
+  await controller.settle();
+  assert.equal(mock.alarms.has('dy_workbench_sync_flush'), false);
+  assert.equal(network.calls.some(c => c.path === '/api/extension/requests'), false);
+  controller.dispose();
+});

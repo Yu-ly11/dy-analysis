@@ -100,6 +100,9 @@
     status: '',
     lastBatch: null,
     running: false,
+    activeTaskId: null,
+    bulkTaskId: null,
+    bulkBusy: false,
     exportScope: 'last',
     expType: 'video',
     pickedCols: [],
@@ -107,6 +110,16 @@
     cmtVideoId: '',
     videoIndex: {}
   };
+
+  let metaQueue = Promise.resolve();
+  function withMetaLock(fn) {
+    const next = metaQueue.then(fn, fn);
+    metaQueue = next.catch(() => {});
+    return next;
+  }
+
+  let dataRefreshTimer = null;
+  let loadDataSeq = 0;
 
   // ==================== 主标签切换 ====================
   document.querySelectorAll('.mainbar button').forEach(btn => {
@@ -117,7 +130,7 @@
       document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
       $('page-' + state.page).classList.add('active');
       if (state.page === 'data') loadData();
-      if (state.page === 'export') refreshExportCount();
+      if (state.page === 'export') { refreshStats().then(refreshExportCount); }
       if (state.page === 'settings') loadWorkbenchStatus(true);
     };
   });
@@ -171,17 +184,23 @@
     $('progWrap').classList.toggle('show', !!show);
   }
   function setProg(pct, text) {
-    $('progBar').style.width = Math.max(0, Math.min(100, pct)) + '%';
+    if (typeof pct === 'number' && isFinite(pct)) {
+      $('progBar').style.width = Math.max(0, Math.min(100, pct)) + '%';
+    }
     if (text !== undefined) $('progText').innerHTML = text;
   }
 
   $('btnStartKw').onclick = async () => {
     if (state.running) { toast('正在采集中，请稍候'); return; }
-    const kws = $('keywords').value.split(/[\r\n,，;；]+/).map(s => s.trim()).filter(Boolean);
+    const kws = $('keywords').value.split(/[\r\n,，;；]+/).map(s => s.trim()).filter(Boolean)
+      .filter((v, i, arr) => arr.indexOf(v) === i);
     if (!kws.length) { toast('请填写关键词'); return; }
 
     const targetCount = Math.max(1, Math.min(500, Number($('targetCount').value) || 50));
+    $('targetCount').value = targetCount;
+    const taskId = 'kw_' + Date.now();
     state.running = true;
+    state.activeTaskId = taskId;
     $('btnStartKw').disabled = true;
     $('btnStartKw').textContent = '采集中…';
     showProg(true);
@@ -189,7 +208,7 @@
 
     const r = await send({
       type: 'KEYWORD_COLLECT',
-      taskId: 'kw_' + Date.now(),
+      taskId,
       keywords: kws,
       kind: $('kind').value,
       targetCount,
@@ -202,16 +221,24 @@
     $('btnStartKw').textContent = '开始采集';
 
     if (r && r.ok) {
-      setProg(100, `采集完成：<b>${r.got}</b> 条`);
+      const reasons = (r.results || [])
+        .filter(x => x && x.reason && (x.count || 0) < (x.target || targetCount))
+        .map(x => `${esc(x.keyword)}：${esc(x.reason)}`);
+      const hint = reasons.length ? `<br><span style="color:#8a8f99">${reasons.join('；')}</span>` : '';
+      setProg(100, `采集完成：<b>${r.got}</b> 条${hint}`);
       toast(`采集完成，共 ${r.got} 条`);
       await refreshStats();
-      // 采集完自动切到导出页，方便立刻导出
-      document.querySelector('.mainbar button[data-page="export"]').click();
+      // 采集完自动切到导出页，方便立刻导出（避免重复触发 refreshExportCount）
+      $('expType').value = $('kind').value === 'author' ? 'author' : 'video';
+      state.expType = $('expType').value;
+      renderCols();
       $('expScope').value = 'last';
       state.exportScope = 'last';
-      await refreshExportCount();
-    } else {      setProg(100, `采集失败：${esc(r && r.error || '未知')}`);
-      toast('采集失败：' + (r && r.error || '未知'));
+      $('batchPickWrap').style.display = 'none';
+      document.querySelector('.mainbar button[data-page="export"]').click();
+    } else {
+      setProg(100, `采集失败：${esc((r && r.error) || '未知')}`);
+      toast('采集失败：' + ((r && r.error) || '未知'));
     }
   };
 
@@ -222,7 +249,9 @@
     const list = all.filter(x => x.kind === want);
     if (!list.length) { toast('没有识别到有效链接'); return; }
 
+    const taskId = 'bt_' + Date.now();
     state.running = true;
+    state.activeTaskId = taskId;
     $('btnStartUrl').disabled = true;
     $('btnStartUrl').textContent = '采集中…';
     showProg(true);
@@ -230,7 +259,7 @@
 
     const r = await send({
       type: 'BATCH_COLLECT',
-      taskId: 'bt_' + Date.now(),
+      taskId,
       urls: list.map(x => x.url),
       kind: want,
       needKeys: want === 'author' ? ['userProfile'] : ['videoDetail']
@@ -241,25 +270,33 @@
     $('btnStartUrl').textContent = '开始采集';
 
     if (r && r.ok) {
-      setProg(100, `采集完成：成功 <b>${r.okCount}</b>，失败 ${r.failed}`);
-      toast(`采集完成，成功 ${r.okCount} 条`);
+      const okCount = r.okCount !== undefined ? r.okCount : (r.results || []).filter(x => x && x.ok).length;
+      const failed = r.failed !== undefined ? r.failed : (list.length - okCount);
+      setProg(100, `采集完成：成功 <b>${okCount}</b>，失败 ${failed}`);
+      toast(`采集完成，成功 ${okCount} 条`);
       await refreshStats();
     } else {
-      setProg(100, `采集失败：${esc(r && r.error || '未知')}`);
+      setProg(100, `采集失败：${esc((r && r.error) || '未知')}`);
+      toast('采集失败：' + ((r && r.error) || '未知'));
     }
   };
 
   // ==================== 统计 ====================
   async function refreshStats() {
-    const r = await send({ type: 'GET_STATS' });
+    const [r, b] = await Promise.all([
+      send({ type: 'GET_STATS' }),
+      send({ type: 'GET_BATCHES' })
+    ]);
     if (r && r.ok) {
       $('cntV').textContent = r.videos;
       $('cntA').textContent = r.authors;
       $('cntC').textContent = r.comments;
       state.lastBatch = r.lastBatch || null;
     }
-    const b = await send({ type: 'GET_BATCHES' });
-    if (b && b.ok) state.batches = b.batches || [];
+    if (b && b.ok) {
+      state.batches = b.batches || [];
+      buildBatchFilter();
+    }
   }
 
   // ==================== 数据页 ====================
@@ -294,9 +331,11 @@
     state.meta = await storeGet(META_KEY, { video: {}, author: {}, comment: {} });
     if (!state.meta.video) state.meta = { video: {}, author: {}, comment: {} };
     state.groups = await storeGet(GROUPS_KEY, []);
+    renderGroupSelect();
   }
 
   async function loadData() {
+    const seq = ++loadDataSeq;
     await loadMeta();
     const type = state.type === 'fav' ? 'video' : state.type;
     const r = await send({
@@ -304,11 +343,13 @@
       kind: type,
       scope: state.scope === 'last' ? 'last' : 'all'
     });
+    if (seq !== loadDataSeq) return;
     state.items = (r && r.ok) ? (r.list || []) : [];
 
     // 评论页需要视频信息来做「大卡片」（标题/封面/达人），先建一个索引
     if (type === 'comment') {
       const vr = await send({ type: 'GET_DATA', kind: 'video', scope: 'all' });
+      if (seq !== loadDataSeq) return;
       const idx = {};
       ((vr && vr.ok && vr.list) || []).forEach(v => {
         if (v && v.aweme_id) idx[String(v.aweme_id)] = v;
@@ -317,8 +358,8 @@
     }
 
     await refreshStats();
+    if (seq !== loadDataSeq) return;
     buildKeywordFilter();
-    buildBatchFilter();
     render();
   }
 
@@ -338,15 +379,19 @@
       state.batches.map(b => {
         const d = new Date(b.startedAt);
         const p = x => String(x).padStart(2, '0');
-        return `<option value="${b.id}">${esc(b.label)} · ${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}（${b.count}）</option>`;
+        return `<option value="${esc(b.id)}">${esc(b.label)} · ${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}（${b.count}）</option>`;
       }).join('');
-    if (cur) $('expBatch').value = cur;
+    if (cur && state.batches.some(b => b && b.id === cur)) $('expBatch').value = cur;
   }
 
   function getMetaOf(item) {
-    const t = item.__type || state.type === 'fav' ? 'video' : state.type;
+    const t = item.__type || (state.type === 'fav' ? 'video' : state.type);
     const id = itemId(item, t);
     return (state.meta[t] && state.meta[t][id]) || {};
+  }
+
+  function isSubComment(c) {
+    return !!(c && c.reply_id && String(c.reply_id) !== '0' && String(c.reply_id) !== String(c.cid));
   }
 
   function itemId(item, type) {
@@ -456,7 +501,7 @@
       let lv1 = 0;
       let ts = 0;
       for (const c of cmts) {
-        if (!c.reply_id || String(c.reply_id) === String(c.cid)) lv1++;
+        if (!isSubComment(c)) lv1++;
         ts = Math.max(ts, Number(c._collectedAt) || 0);
       }
       groups.push({ vid, video, cmts, lv1, replies: cmts.length - lv1, ts });
@@ -468,17 +513,34 @@
 
   /**
    * 视频内的评论排序：一级评论保持接口原顺序（= 抖音评论区默认排序），
-   * 子评论紧跟在自己的父评论后面，按点赞降序。
-   * 这样导出的顺序和你在抖音里看到的层级一致。
+   * 子评论（含多级回复）紧跟在对应一级评论后面，按点赞降序。
    */
   function orderComments(list) {
+    const byId = new Map();
+    for (const c of list) {
+      if (c && c.cid) byId.set(String(c.cid), c);
+    }
+    const findRootId = (c) => {
+      let cur = c;
+      const visited = new Set();
+      while (cur && isSubComment(cur)) {
+        const pid = String(cur.reply_id);
+        if (visited.has(pid)) break;
+        visited.add(pid);
+        const parent = byId.get(pid);
+        if (!parent) return pid;
+        cur = parent;
+      }
+      return cur && cur.cid ? String(cur.cid) : '';
+    };
+
     const byParent = new Map();
     const roots = [];
     for (const c of list) {
-      const rid = c.reply_id ? String(c.reply_id) : '';
-      if (rid && rid !== String(c.cid)) {
-        if (!byParent.has(rid)) byParent.set(rid, []);
-        byParent.get(rid).push(c);
+      if (isSubComment(c)) {
+        const rootId = findRootId(c);
+        if (!byParent.has(rootId)) byParent.set(rootId, []);
+        byParent.get(rootId).push(c);
       } else {
         roots.push(c);
       }
@@ -618,13 +680,17 @@
       return;
     }
     if (act === 'dl') {
+      if (state.bulkBusy) { toast('已有批量操作进行中，请稍候'); return; }
+      state.bulkBusy = true;
       toast('正在解析下载地址…');
-      const r = await send({
-        type: 'DOWNLOAD_MEDIA', ids: [vid], types: ['video', 'image', 'cover'],
-        taskId: 'dl_' + Date.now()
-      });
-      if (r && r.ok) toast(`已入队 ${(r.result || {}).ok} 个文件`);
-      else toast((r && r.error) || '下载失败');
+      try {
+        const r = await send({
+          type: 'DOWNLOAD_MEDIA', ids: [vid], types: ['video', 'image', 'cover'],
+          taskId: 'dl_' + Date.now()
+        });
+        if (r && r.ok) toast(`已入队 ${((r.result || {}).ok) || 0} 个文件`);
+        else toast((r && r.error) || '下载失败');
+      } finally { state.bulkBusy = false; }
       return;
     }
     if (act === 'open' && url) { chrome.tabs.create({ url }); return; }
@@ -650,7 +716,8 @@
         sheetName: sheet.name,
         colWidths: sheet.columns.map(c => c.width || 18)
       });
-      downloadBlob(blob, `DY_评论_${vid}_${stamp()}.xlsx`);
+      const safeVid = String(vid).replace(/[^\w.-]/g, '_') || 'video';
+      downloadBlob(blob, `DY_评论_${safeVid}_${stamp()}.xlsx`);
       toast(`已导出 ${rows.length} 条评论`);
     } catch (e) {
       toast('导出失败：' + e.message);
@@ -667,7 +734,7 @@
     if (m.status === 'reject') cls.push('st-reject');
     if (m.status === 'pending') cls.push('st-pending');
     // 子评论缩进显示，一眼看出层级
-    if (type === 'comment' && x.reply_id && String(x.reply_id) !== String(x.cid)) cls.push('cmt-reply');
+    if (type === 'comment' && isSubComment(x)) cls.push('cmt-reply');
 
     // 标题
     let title = '';
@@ -729,7 +796,7 @@
       const SRC = { videoDetail: '详情页', feed: '推荐页', userPost: '达人作品', mix: '合集', search: '搜索' };
       tags.push(`<span class="tag rep">${esc(SRC[x._source] || x._source)}</span>`);
     }
-    if (type === 'comment' && x.reply_id && String(x.reply_id) !== String(x.cid)) {
+    if (type === 'comment' && isSubComment(x)) {
       tags.push('<span class="tag rep">子评论</span>');
     }
     if (needEnrich) tags.push('<span class="warn">数据不全</span>');
@@ -755,19 +822,22 @@
     </div>`;
   }
 
-  async function patchMeta(ids, patch) {
+  function patchMeta(ids, patch) {
     const type = state.type === 'fav' ? 'video' : state.type;
-    const next = {
-      video: Object.assign({}, state.meta.video),
-      author: Object.assign({}, state.meta.author),
-      comment: Object.assign({}, state.meta.comment)
-    };
-    for (const id of ids) {
-      next[type][id] = Object.assign({}, next[type][id] || {}, patch, { ts: Date.now() });
-    }
-    state.meta = next;
-    await storeSet(META_KEY, next);
-    render();
+    return withMetaLock(async () => {
+      const latest = await storeGet(META_KEY, { video: {}, author: {}, comment: {} });
+      const next = {
+        video: Object.assign({}, latest.video),
+        author: Object.assign({}, latest.author),
+        comment: Object.assign({}, latest.comment)
+      };
+      for (const id of ids) {
+        next[type][id] = Object.assign({}, next[type][id] || {}, patch, { ts: Date.now() });
+      }
+      state.meta = next;
+      await storeSet(META_KEY, next);
+      render();
+    });
   }
 
   async function handleCardAct(act, id, val) {
@@ -790,32 +860,47 @@
       return;
     }
     if (act === 'dl') {
-      // 单条下载：视频/图集 + 封面（音乐留给「下载全部素材」）
+      if (state.bulkBusy) { toast('已有批量操作进行中，请稍候'); return; }
+      state.bulkBusy = true;
       toast('正在解析下载地址…');
-      const r = await send({
-        type: 'DOWNLOAD_MEDIA',
-        ids: [id],
-        types: ['video', 'image', 'cover'],
-        taskId: 'dl_' + Date.now()
-      });
-      if (r && r.ok) {
-        const s = r.result || {};
-        toast(`已入队 ${s.ok} 个文件` + (s.backfilled ? '（已补全下载地址）' : '') + (s.fail ? `，失败 ${s.fail}` : ''));
-        if (s.backfilled) await loadData();
-      } else {
-        toast((r && r.error) || '下载失败');
+      try {
+        const taskId = 'dl_' + Date.now();
+        state.bulkTaskId = taskId;
+        const r = await send({
+          type: 'DOWNLOAD_MEDIA',
+          ids: [id],
+          types: ['video', 'image', 'cover'],
+          taskId
+        });
+        if (r && r.ok) {
+          const s = r.result || {};
+          toast(`已入队 ${s.ok || 0} 个文件` + (s.backfilled ? '（已补全下载地址）' : '') + (s.fail ? `，失败 ${s.fail}` : ''));
+          if (s.backfilled) await loadData();
+        } else {
+          toast((r && r.error) || '下载失败');
+        }
+      } finally {
+        state.bulkBusy = false;
       }
       return;
     }
 
     if (act === 'enrich') {
+      if (state.bulkBusy) { toast('已有批量操作进行中，请稍候'); return; }
+      state.bulkBusy = true;
       toast('正在补全…');
-      const r = await send({ type: 'ENRICH_DATA', kind: type, ids: [id], taskId: 'en_' + Date.now() });
-      if (r && r.ok) {
-        toast(r.result && r.result.ok ? '补全成功' : '补全失败（页面未返回数据）');
-        await loadData();
-      } else {
-        toast('补全失败');
+      try {
+        const taskId = 'en_' + Date.now();
+        state.bulkTaskId = taskId;
+        const r = await send({ type: 'ENRICH_DATA', kind: type, ids: [id], taskId });
+        if (r && r.ok) {
+          toast(r.result && r.result.ok ? '补全成功' : '补全失败（页面未返回数据）');
+          await loadData();
+        } else {
+          toast((r && r.error) || '补全失败');
+        }
+      } finally {
+        state.bulkBusy = false;
       }
       return;
     }
@@ -869,71 +954,109 @@
   };
 
   $('btnDelSel').onclick = async () => {
+    if (state.bulkBusy) { toast('已有操作进行中，请稍候'); return; }
     const ids = selectedIds();
     if (!ids.length) return;
     if (!confirm(`确定删除选中的 ${ids.length} 条数据？不可恢复。`)) return;
-    const type = state.type === 'fav' ? 'video' : state.type;
-    const key = type === 'video' ? 'dy_videos' : type === 'author' ? 'dy_authors' : 'dy_comments';
-    const obj = await storeGet(key, {});
-    ids.forEach(id => delete obj[id]);
-    await storeSet(key, obj);
-    state.selected.clear();
-    toast('已删除');
-    await loadData();
+    state.bulkBusy = true;
+    try {
+      const type = state.type === 'fav' ? 'video' : state.type;
+      const r = await send({ type: 'DELETE_ITEMS', kind: type, ids });
+      if (!r || !r.ok) {
+        toast((r && r.error) || '删除失败');
+        return;
+      }
+      state.selected.clear();
+      if (type === 'comment' && state.cmtVideoId) {
+        const left = state.items.filter(c => String(c.aweme_id) === state.cmtVideoId && !ids.includes(String(c.cid)));
+        if (!left.length) state.cmtVideoId = '';
+      }
+      toast(`已删除 ${r.removed || ids.length} 条`);
+      await loadData();
+    } finally {
+      state.bulkBusy = false;
+    }
   };
 
   $('btnUpdate').onclick = async () => {
+    if (state.bulkBusy) { toast('已有批量操作进行中，请稍候'); return; }
     const ids = selectedIds();
     if (!ids.length) return;
     const type = state.type === 'fav' ? 'video' : state.type;
     if (type === 'comment') { toast('评论不支持重采'); return; }
     if (!confirm(`重新采集选中的 ${ids.length} 条？会打开页面逐条重采，覆盖旧数据。`)) return;
+    state.bulkBusy = true;
+    const taskId = 'up_' + Date.now();
+    state.bulkTaskId = taskId;
+    $('btnShotZip').style.display = 'none';
     $('proginfo').textContent = `重采中 0/${ids.length}…`;
     $('progbar2').classList.add('show');
-    const r = await send({ type: 'UPDATE_DATA', kind: type, ids, taskId: 'up_' + Date.now() });
-    $('progbar2').classList.remove('show');
-    if (r && r.ok) { toast(`重采完成：成功 ${r.result.ok}，失败 ${r.result.fail}`); await loadData(); }
-    else toast('重采失败');
+    try {
+      const r = await send({ type: 'UPDATE_DATA', kind: type, ids, taskId });
+      $('progbar2').classList.remove('show');
+      if (r && r.ok && r.result) { toast(`重采完成：成功 ${r.result.ok}，失败 ${r.result.fail}`); await loadData(); }
+      else toast((r && r.error) || '重采失败');
+    } finally {
+      state.bulkBusy = false;
+    }
   };
 
   $('btnEnrich').onclick = async () => {
+    if (state.bulkBusy) { toast('已有批量操作进行中，请稍候'); return; }
     const ids = selectedIds();
     if (!ids.length) return;
     const type = state.type === 'fav' ? 'video' : state.type;
     if (type === 'comment') { toast('评论无需补全'); return; }
     if (!confirm(`补全选中的 ${ids.length} 条数据？会逐条打开页面获取完整粉丝数/评论数。`)) return;
+    state.bulkBusy = true;
+    const taskId = 'en_' + Date.now();
+    state.bulkTaskId = taskId;
+    $('btnShotZip').style.display = 'none';
     $('proginfo').textContent = `补全中 0/${ids.length}…`;
     $('progbar2').classList.add('show');
-    const r = await send({ type: 'ENRICH_DATA', kind: type, ids, taskId: 'en_' + Date.now() });
-    $('progbar2').classList.remove('show');
-    if (r && r.ok) { toast(`补全完成：成功 ${r.result.ok}，失败 ${r.result.fail}`); await loadData(); }
-    else toast('补全失败');
+    try {
+      const r = await send({ type: 'ENRICH_DATA', kind: type, ids, taskId });
+      $('progbar2').classList.remove('show');
+      if (r && r.ok && r.result) { toast(`补全完成：成功 ${r.result.ok}，失败 ${r.result.fail}`); await loadData(); }
+      else toast((r && r.error) || '补全失败');
+    } finally {
+      state.bulkBusy = false;
+    }
   };
 
   // ---- P1/P2：批量下载 ----
   async function runDownload(ids, scope, all) {
+    if (state.bulkBusy) { toast('已有批量操作进行中，请稍候'); return; }
+    state.bulkBusy = true;
     const types = all ? ['video', 'image', 'cover', 'music'] : ['video', 'image'];
+    const taskId = 'dl_' + Date.now();
+    state.bulkTaskId = taskId;
+    $('btnShotZip').style.display = 'none';
     $('proginfo').textContent = '正在解析下载地址…';
     $('progbar2').classList.add('show');
-    const r = await send({
-      type: 'DOWNLOAD_MEDIA',
-      ids: ids || undefined,
-      scope: scope,
-      types: types,
-      taskId: 'dl_' + Date.now()
-    });
-    $('progbar2').classList.remove('show');
-    if (r && r.ok) {
-      const s = r.result || {};
-      toast(
-        `已入队 ${s.ok} 个文件` +
-        (s.backfilled ? `，自动补全地址 ${s.backfilled} 条` : '') +
-        (s.skipped ? `，跳过 ${s.skipped} 条（无可用地址）` : '') +
-        (s.fail ? `，失败 ${s.fail}` : '')
-      );
-      if (s.backfilled) await loadData();
-    } else {
-      toast((r && r.error) || '下载失败');
+    try {
+      const r = await send({
+        type: 'DOWNLOAD_MEDIA',
+        ids: ids || undefined,
+        scope: scope,
+        types: types,
+        taskId
+      });
+      $('progbar2').classList.remove('show');
+      if (r && r.ok) {
+        const s = r.result || {};
+        toast(
+          `已入队 ${s.ok || 0} 个文件` +
+          (s.backfilled ? `，自动补全地址 ${s.backfilled} 条` : '') +
+          (s.skipped ? `，跳过 ${s.skipped} 条（无可用地址）` : '') +
+          (s.fail ? `，失败 ${s.fail}` : '')
+        );
+        if (s.backfilled) await loadData();
+      } else {
+        toast((r && r.error) || '下载失败');
+      }
+    } finally {
+      state.bulkBusy = false;
     }
   }
 
@@ -964,6 +1087,7 @@
 
   // ---- P4：批量导出评论 ----
   $('btnComment').onclick = async () => {
+    if (state.bulkBusy) { toast('已有批量操作进行中，请稍候'); return; }
     const type = state.type === 'fav' ? 'video' : state.type;
     if (type !== 'video') { toast('请切到「视频」标签页选视频'); return; }
     let ids = selectedIds();
@@ -976,61 +1100,78 @@
     }
     if (!ids.length) { toast('没有可采集的视频'); return; }
     const limit = Math.max(1, Math.min(2000, Number($('cmtLimit').value) || 100));
+    $('cmtLimit').value = limit;
     if (!confirm(
       `${fromPage ? '（未勾选，使用当前页）' : ''}采集 ${ids.length} 条视频，每条最多 ${limit} 条评论（含子评论）？\n\n` +
       '评论会作为新批次入库，去「导出」页选「本次采集」即可导出。'
     )) return;
 
+    state.bulkBusy = true;
+    const taskId = 'cm_' + Date.now();
+    state.bulkTaskId = taskId;
+    $('btnShotZip').style.display = 'none';
     $('proginfo').textContent = `评论采集 0/${ids.length}…`;
     $('progbar2').classList.add('show');
-    const r = await send({
-      type: 'COMMENT_COLLECT',
-      ids: ids,
-      limit: limit,
-      taskId: 'cm_' + Date.now()
-    });
-    $('progbar2').classList.remove('show');
-    if (r && r.ok) {
-      const s = r.result || {};
-      const parts = [`采到 ${s.saved} 条评论`];
-      if (s.empty) parts.push(`${s.empty} 条无评论`);
-      if (s.fail) parts.push(`${s.fail} 条失败`);
-      toast(parts.join('，'), 3500);
+    try {
+      const r = await send({
+        type: 'COMMENT_COLLECT',
+        ids: ids,
+        limit: limit,
+        taskId
+      });
+      $('progbar2').classList.remove('show');
+      if (r && r.ok) {
+        const s = r.result || {};
+        const parts = [`采到 ${s.saved || 0} 条评论`];
+        if (s.empty) parts.push(`${s.empty} 条无评论`);
+        if (s.fail) parts.push(`${s.fail} 条失败`);
+        toast(parts.join('，'), 3500);
 
-      // 一条都没采到就把原因摊开，别让用户猜
-      if (!s.saved) {
-        const reasons = (s.failed || []).map(x => x.error).filter(Boolean).slice(0, 3);
-        const hint = s.fail
-          ? '\n\n可能原因：\n· 主动请求通道没通（去设置页点「测试主动请求通道」）\n· 抖音正在风控（换个页面/稍后再试）'
-          : '';
-        alert('这次没有采到评论。\n\n' + (reasons.length ? reasons.map(x => '· ' + x).join('\n') : '接口返回为空') + hint);
+        if (!s.saved) {
+          const reasons = (s.failed || []).map(x => x.error).filter(Boolean).slice(0, 3);
+          const hint = s.fail
+            ? '\n\n可能原因：\n· 主动请求通道没通（去设置页点「测试主动请求通道」）\n· 抖音正在风控（换个页面/稍后再试）'
+            : '';
+          alert('这次没有采到评论。\n\n' + (reasons.length ? reasons.map(x => '· ' + x).join('\n') : '接口返回为空') + hint);
+        }
+        await refreshStats();
+        if (state.page === 'data') await loadData();
+      } else {
+        toast((r && r.error) || '评论采集失败', 3500);
+        if (r && r.error) alert('评论采集失败：' + r.error);
       }
-      await refreshStats();
-      if (state.page === 'data') await loadData();
-    } else {
-      toast((r && r.error) || '评论采集失败', 3500);
-      if (r && r.error) alert('评论采集失败：' + r.error);
+    } finally {
+      state.bulkBusy = false;
     }
   };
 
   $('btnShot').onclick = async () => {
+    if (state.bulkBusy) { toast('已有批量操作进行中，请稍候'); return; }
     const type = state.type === 'fav' ? 'video' : state.type;
     if (type === 'comment') { toast('评论不支持截图'); return; }
     const ids = selectedIds();
     if (!ids.length) return;
     if (!confirm(`对选中的 ${ids.length} 条逐条截图？过程中浏览器会切页。`)) return;
+    state.bulkBusy = true;
+    const taskId = 'sh_' + Date.now();
+    state.bulkTaskId = taskId;
+    $('btnShotZip').style.display = 'none';
     $('proginfo').textContent = `截图 0/${ids.length}…`;
     $('progbar2').classList.add('show');
-    const r = await send({
-      type: 'CAPTURE_BATCH',
-      taskId: 'sh_' + Date.now(),
-      targets: ids.map(id => ({ id, type }))
-    });
-    if (r && r.ok) {
-      $('proginfo').textContent = `截图完成：成功 ${r.result.ok}，失败 ${r.result.fail}`;
-      $('btnShotZip').style.display = '';
-    } else {
-      $('proginfo').textContent = '截图失败';
+    try {
+      const r = await send({
+        type: 'CAPTURE_BATCH',
+        taskId,
+        targets: ids.map(id => ({ id, type }))
+      });
+      if (r && r.ok && r.result) {
+        $('proginfo').textContent = `截图完成：成功 ${r.result.ok}，失败 ${r.result.fail}`;
+        if (r.result.ok > 0) $('btnShotZip').style.display = '';
+      } else {
+        $('proginfo').textContent = '截图失败：' + ((r && r.error) || '未知');
+      }
+    } finally {
+      state.bulkBusy = false;
     }
   };
 
@@ -1045,22 +1186,17 @@
     for (const id of ids) {
       const b64 = String(shots[id].dataUrl || '').split(',')[1] || '';
       if (!b64) continue;
-      const bin = atob(b64);
-      const u8 = new Uint8Array(bin.length);
-      for (let j = 0; j < bin.length; j++) u8[j] = bin.charCodeAt(j);
-      files.push({ name: `${i++}_${shots[id].type || 'video'}_${id}.jpg`, data: u8 });
+      try {
+        const bin = atob(b64);
+        const u8 = new Uint8Array(bin.length);
+        for (let j = 0; j < bin.length; j++) u8[j] = bin.charCodeAt(j);
+        files.push({ name: `${i++}_${shots[id].type || 'video'}_${id}.jpg`, data: u8 });
+      } catch (e) {}
     }
     if (!files.length) { toast('截图数据为空'); return; }
     const zip = window.DYZip.buildZip(files);
     const blob = new Blob([zip], { type: 'application/zip' });
-    const url = URL.createObjectURL(blob);
-    const d = new Date();
-    const p = x => String(x).padStart(2, '0');
-    chrome.downloads.download({
-      url,
-      filename: `DY_screenshots_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}.zip`,
-      saveAs: true
-    }, () => setTimeout(() => URL.revokeObjectURL(url), 60000));
+    downloadBlob(blob, `DY_screenshots_${stamp()}.zip`);
     toast(`已打包 ${files.length} 张`);
   };
 
@@ -1068,8 +1204,12 @@
     const name = prompt('分组名称');
     if (!name || !name.trim()) return;
     const g = { id: 'g_' + Date.now(), name: name.trim(), ts: Date.now() };
-    state.groups.push(g);
-    await storeSet(GROUPS_KEY, state.groups);
+    await withMetaLock(async () => {
+      const latest = await storeGet(GROUPS_KEY, []);
+      latest.push(g);
+      state.groups = latest;
+      await storeSet(GROUPS_KEY, latest);
+    });
     const ids = selectedIds();
     if (ids.length) await patchMeta(ids, { group: g.id });
     toast('已创建分组');
@@ -1078,8 +1218,10 @@
 
   function renderGroupSelect() {
     const sel = $('group');
+    const cur = sel.value;
     sel.innerHTML = '<option value="">全部分组</option>' +
-      state.groups.map(g => `<option value="${g.id}">${esc(g.name)}</option>`).join('');
+      state.groups.map(g => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join('');
+    if (cur && state.groups.some(g => g && g.id === cur)) sel.value = cur;
   }
 
   // ==================== 导出页 ====================
@@ -1169,6 +1311,8 @@
   function downloadBlob(blob, filename) {
     const url = URL.createObjectURL(blob);
     chrome.downloads.download({ url, filename, saveAs: true }, () => {
+      const err = chrome.runtime.lastError;
+      if (err) toast('下载失败：' + err.message);
       setTimeout(() => URL.revokeObjectURL(url), 60000);
     });
   }
@@ -1180,14 +1324,17 @@
   }
 
   $('btnExport').onclick = async () => {
-    const rows = await fetchExportRows();
-    if (!rows.length) { toast('当前范围没有数据'); return; }
-    if (!state.pickedCols.length) { toast('请至少选一列'); return; }
-
-    const sheet = window.DYMapper.toSheet(state.expType, rows, state.pickedCols);
-    const base = `DY_${state.expType}_${stamp()}`;
-
+    const btn = $('btnExport');
+    if (btn.disabled) return;
+    btn.disabled = true;
     try {
+      const rows = await fetchExportRows();
+      if (!rows.length) { toast('当前范围没有数据'); return; }
+      if (!state.pickedCols.length) { toast('请至少选一列'); return; }
+
+      const sheet = window.DYMapper.toSheet(state.expType, rows, state.pickedCols);
+      const base = `DY_${state.expType}_${stamp()}`;
+
       if ($('expFormat').value === 'xlsx') {
         const blob = window.DYXlsx.buildXlsx([sheet.header].concat(sheet.body), {
           sheetName: sheet.name,
@@ -1209,12 +1356,15 @@
       toast(`已导出 ${rows.length} 条`);
     } catch (e) {
       toast('导出失败：' + e.message);
+    } finally {
+      btn.disabled = false;
     }
   };
 
   $('btnCopyTsv').onclick = async () => {
     const rows = await fetchExportRows();
     if (!rows.length) { toast('当前范围没有数据'); return; }
+    if (!state.pickedCols.length) { toast('请至少选一列'); return; }
     const sheet = window.DYMapper.toSheet(state.expType, rows, state.pickedCols);
     const clean = v => String(v == null ? '' : v).replace(/[\t\r\n]/g, ' ');
     const text = [sheet.header.map(clean).join('\t')]
@@ -1307,18 +1457,29 @@
   }
 
   $('btnSaveSettings').onclick = async () => {
+    const minDelay = Math.max(500, Number($('minDelay').value) || 2500);
+    const maxDelay = Math.max(minDelay, Number($('maxDelay').value) || 6000);
+    const pageTimeout = Math.max(5000, Number($('pageTimeout').value) || 20000);
+    const scrollTimes = Math.max(0, Math.min(20, Number.isFinite(Number($('scrollTimes').value)) ? Number($('scrollTimes').value) : 3));
+    const scrollDelay = Math.max(300, Number($('scrollDelay').value) || 1500);
+    $('minDelay').value = minDelay;
+    $('maxDelay').value = maxDelay;
+    $('pageTimeout').value = pageTimeout;
+    $('scrollTimes').value = scrollTimes;
+    $('scrollDelay').value = scrollDelay;
+
     const s = {
-      minDelay: Number($('minDelay').value) || 2500,
-      maxDelay: Number($('maxDelay').value) || 6000,
-      pageTimeout: Number($('pageTimeout').value) || 20000,
-      scrollTimes: Number($('scrollTimes').value) || 0,
-      scrollDelay: Number($('scrollDelay').value) || 1500,
+      minDelay,
+      maxDelay,
+      pageTimeout,
+      scrollTimes,
+      scrollDelay,
       openInForeground: $('openInForeground').value === 'true',
       fastMode: $('fastMode').value === 'true',
       passiveCollect: $('passiveCollect').value === 'true'
     };
     const r = await send({ type: 'SET_SETTINGS', settings: s });
-    toast(r && r.ok ? '设置已保存' : '保存失败');
+    toast(r && r.ok ? '设置已保存' : ((r && r.error) || '保存失败'));
   };
 
   $('btnSeenLog').onclick = async () => {
@@ -1351,7 +1512,27 @@
   $('btnClearAll').onclick = async () => {
     if (!confirm('清空全部数据？包括视频、达人、评论、批次记录，不可恢复。')) return;
     const r = await send({ type: 'CLEAR', kind: 'all' });
-    if (r && r.ok) { toast('已清空'); await refreshStats(); await loadData(); }
+    if (r && r.ok) {
+      state.selected.clear();
+      state.cmtVideoId = '';
+      state.meta = { video: {}, author: {}, comment: {} };
+      state.groups = [];
+      state.batches = [];
+      state.items = [];
+      state.filtered = [];
+      state.kw = '';
+      state.group = '';
+      state.status = '';
+      await storeSet(GROUPS_KEY, []);
+      renderGroupSelect();
+      buildBatchFilter();
+      toast('已清空');
+      await refreshStats();
+      if (state.page === 'data') await loadData();
+      if (state.page === 'export') await refreshExportCount();
+    } else {
+      toast((r && r.error) || '清空失败');
+    }
   };
 
   // ==================== 后台消息 ====================
@@ -1360,11 +1541,22 @@
     if (msg.type === 'WORKBENCH_SYNC_STATUS') renderWorkbenchStatus(msg.status, false);
 
     if (msg.type === 'DATA_UPDATED') {
-      if (state.page === 'data') loadData();
-      refreshStats();
+      clearTimeout(dataRefreshTimer);
+      dataRefreshTimer = setTimeout(() => {
+        if (state.page === 'data') loadData();
+        else {
+          refreshStats().then(() => {
+            if (state.page === 'export') refreshExportCount();
+          });
+        }
+      }, 180);
+      return;
     }
 
-    // 采集进度
+    // 采集进度：仅响应当前面板发起的任务
+    if ((msg.type === 'KEYWORD_PROGRESS' || msg.type === 'BATCH_PROGRESS') && msg.event) {
+      if (msg.taskId && state.activeTaskId && msg.taskId !== state.activeTaskId) return;
+    }
     if (msg.type === 'KEYWORD_PROGRESS' && msg.event) {
       const e = msg.event;
       const idx = (e.index || 0) + 1;
@@ -1387,7 +1579,8 @@
             `<span style="color:#8a8f99">接口响应 ${e.responses || 0} 次。${esc(e.reason || '')}</span>`);
         } else {
           setProg((idx / tot) * 95,
-            `[${idx}/${tot}] 「<b>${esc(e.keyword || '')}</b>」完成，采到 ${cnt} 条`);
+            `[${idx}/${tot}] 「<b>${esc(e.keyword || '')}</b>」完成，采到 ${cnt} 条` +
+            (e.reason ? ` <span style="color:#8a8f99">（${esc(e.reason)}）</span>` : ''));
         }
       }
     }
@@ -1400,6 +1593,12 @@
       else if (e.phase === 'start') setProg((idx / tot) * 90, `[${idx}/${tot}] 打开 ${esc(e.url || '')}`);
       else if (e.phase === 'done') setProg((idx / tot) * 95, `[${idx}/${tot}] 完成`);
       else if (e.phase === 'wait') setProg(undefined, `[${idx}/${tot}] 等待 ${e.delay}ms…`);
+    }
+
+    if (msg.taskId && state.bulkTaskId && msg.taskId !== state.bulkTaskId) {
+      if (['ENRICH_PROGRESS', 'ENRICH_DONE', 'CAPTURE_PROGRESS', 'CAPTURE_DONE', 'MEDIA_PROGRESS', 'MEDIA_DONE', 'COMMENT_PROGRESS', 'COMMENT_DONE'].includes(msg.type)) {
+        return;
+      }
     }
 
     if (msg.type === 'ENRICH_PROGRESS' && msg.event) {
@@ -1479,9 +1678,9 @@
   (async function init() {
     await refreshStats();
     await loadSettings();
+    await loadMeta();
     await loadWorkbenchStatus(true);
     renderCols();
-    renderGroupSelect();
 
     // 默认导出页用「本次采集」范围
     state.exportScope = 'last';

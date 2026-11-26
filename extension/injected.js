@@ -21,6 +21,10 @@
   const CHANNEL = 'DY_COLLECTOR';
   const MAX_NODES = 30000;     // 单次遍历的最大节点数（防大 JSON 卡死）
   const MAX_DEPTH = 14;        // 最大递归深度
+  const TARGET_ORIGIN = (typeof window !== 'undefined' && window.location && window.location.origin && window.location.origin !== 'null')
+    ? window.location.origin
+    : '*';
+  let bypassDepth = 0;         // 主动请求通道调用期间跳过旁路重复拦截
 
   // ============================================================
   //  1. 字段精简：只保留导出需要的字段
@@ -89,18 +93,23 @@
       cover_url: firstUrl(vd.cover) || firstUrl(vd.origin_cover) || null,
       // ★ 无水印下载的钥匙：play_addr.uri 拼 /aweme/v1/play/?video_id=uri
       //   注意 video_url 是「带水印」的 CDN 直链，不能拿来当无水印用。
-      play_uri: (vd.play_addr && vd.play_addr.uri) || '',
+      play_uri: (vd.play_addr && vd.play_addr.uri) || (vd.play_addr_h264 && vd.play_addr_h264.uri) || '',
       // 图集：拍平成「最终可用 URL」，每张取最大分辨率
       image_urls: (Array.isArray(a.images) ? a.images : [])
-        .map(function (img) { return lastUrl(img); }).filter(Boolean),
+        .map(function (img) {
+          return lastUrl(img && (img.origin_url || img.download_url || img));
+        }).filter(Boolean),
       // 封面取最大尺寸（tab 缩略图太小，做 AI 多模态时不能用）
       cover_best: lastUrl(vd.cover) || lastUrl(vd.origin_cover) || null,
       music_url: firstUrl(a.music && a.music.play_url) || '',
       music_title: (a.music && (a.music.title || a.music.author)) || '',
       text_extra: (Array.isArray(a.text_extra) ? a.text_extra : [])
         .map(t => t && t.hashtag_name).filter(Boolean),
-      suggest_words: ((a.suggest_words && a.suggest_words.suggest_words) || [])
-        .map(s => s && s.words && s.words[0] && s.words[0].word).filter(Boolean),
+      suggest_words: (Array.isArray(a.suggest_words)
+        ? a.suggest_words
+        : ((a.suggest_words && a.suggest_words.suggest_words) || []))
+        .map(s => (typeof s === 'string' ? s : (s && s.words && s.words[0] && s.words[0].word) || (s && s.word)))
+        .filter(Boolean),
       poi_name: (a.poi_info && a.poi_info.name) || ''
     };
   }
@@ -190,10 +199,42 @@
    * 广度优先遍历整个响应，把所有符合特征的节点挑出来。
    * 用 Map 去重，同时限制节点数防卡死。
    */
+  function mergeSlimAweme(prev, next) {
+    if (!prev) return next;
+    const pa = prev.author || {};
+    const na = next.author || {};
+    const ps = prev.statistics || {};
+    const ns = next.statistics || {};
+    return Object.assign({}, prev, next, {
+      desc: next.desc || prev.desc || '',
+      create_time: next.create_time || prev.create_time || 0,
+      play_uri: next.play_uri || prev.play_uri || '',
+      video_url: next.video_url || prev.video_url || null,
+      cover_url: next.cover_url || prev.cover_url || null,
+      cover_best: next.cover_best || prev.cover_best || null,
+      image_urls: (next.image_urls && next.image_urls.length) ? next.image_urls : (prev.image_urls || []),
+      author: Object.assign({}, pa, na, {
+        unique_id: na.unique_id || pa.unique_id || '',
+        short_id: na.short_id || pa.short_id || '',
+        nickname: na.nickname || pa.nickname || '',
+        signature: na.signature || pa.signature || '',
+        follower_count: na.follower_count != null ? na.follower_count : pa.follower_count
+      }),
+      statistics: Object.assign({}, ps, ns, {
+        digg_count: ns.digg_count != null ? ns.digg_count : ps.digg_count,
+        comment_count: ns.comment_count != null ? ns.comment_count : ps.comment_count,
+        share_count: ns.share_count != null ? ns.share_count : ps.share_count,
+        collect_count: ns.collect_count != null ? ns.collect_count : ps.collect_count,
+        play_count: ns.play_count != null ? ns.play_count : ps.play_count
+      })
+    });
+  }
+
   function classify(root) {
     const videos = new Map();
     const users = new Map();
     const comments = new Map();
+    const visited = typeof WeakSet === 'function' ? new WeakSet() : null;
 
     let count = 0;
     // 用索引指针做「先进先出」遍历，保证输出顺序与页面返回顺序一致
@@ -206,6 +247,10 @@
       if (++count > MAX_NODES) break;
       if (d > MAX_DEPTH) continue;
       if (!v || typeof v !== 'object') continue;
+      if (visited) {
+        if (visited.has(v)) continue;
+        visited.add(v);
+      }
 
       if (Array.isArray(v)) {
         for (let i = 0; i < v.length; i++) queue.push({ v: v[i], d: d + 1 });
@@ -217,15 +262,28 @@
       if (isComment(v)) {
         const s = slimComment(v);
         if (!comments.has(s.cid)) comments.set(s.cid, s);
+        if (Array.isArray(v.reply_comment) && v.reply_comment.length) {
+          for (let i = 0; i < v.reply_comment.length; i++) {
+            const sub = v.reply_comment[i];
+            if (sub && typeof sub === 'object') {
+              if (!sub.reply_id) sub.reply_id = v.cid;
+              if (!sub.aweme_id && v.aweme_id) sub.aweme_id = v.aweme_id;
+              queue.push({ v: sub, d: d + 1 });
+            }
+          }
+        }
         continue;
       }
 
       if (isAweme(v)) {
         const s = slimAweme(v);
-        if (!videos.has(s.aweme_id)) videos.set(s.aweme_id, s);
+        videos.set(s.aweme_id, mergeSlimAweme(videos.get(s.aweme_id), s));
         // 作者信息仍然合并一份（用于达人沉淀）
-        if (s.author.sec_uid && !users.has(s.author.sec_uid)) {
-          users.set(s.author.sec_uid, Object.assign({}, s.author));
+        if (s.author.sec_uid) {
+          const pu = users.get(s.author.sec_uid);
+          if (!pu || (s.author.nickname && !pu.nickname) || (s.author.follower_count != null && pu.follower_count == null)) {
+            users.set(s.author.sec_uid, Object.assign({}, pu || {}, s.author));
+          }
         }
         continue;  // 不再深入 aweme 内部，避免把 author 当独立用户
       }
@@ -233,7 +291,9 @@
       if (isUser(v)) {
         const s = slimUser(v);
         const prev = users.get(s.sec_uid);
-        if (!prev || (s.nickname && !prev.nickname)) users.set(s.sec_uid, s);
+        if (!prev || (s.nickname && !prev.nickname) || (s.follower_count != null && prev.follower_count == null)) {
+          users.set(s.sec_uid, Object.assign({}, prev || {}, s));
+        }
         continue;
       }
 
@@ -290,14 +350,25 @@
 
     // 合并：把所有 part 的 data / aweme_list / comments 数组拼起来
     const merged = { data: [], _parts: parts.length };
+    const appendArr = arr => {
+      for (let i = 0; i < arr.length; i++) merged.data.push(arr[i]);
+    };
+    let sawPayload = false;
+    let firstCode;
     for (const p of parts) {
-      if (Array.isArray(p.data)) merged.data.push.apply(merged.data, p.data);
-      else if (Array.isArray(p.aweme_list)) merged.data.push.apply(merged.data, p.aweme_list);
-      else if (Array.isArray(p.comments)) merged.data.push.apply(merged.data, p.comments);
-      else merged.data.push(p);
+      let picked = false;
+      if (Array.isArray(p.data)) { appendArr(p.data); picked = true; }
+      if (Array.isArray(p.aweme_list)) { appendArr(p.aweme_list); picked = true; }
+      if (Array.isArray(p.comments)) { appendArr(p.comments); picked = true; }
+      if (!picked) merged.data.push(p);
+      else sawPayload = true;
       if (p.has_more !== undefined) merged.has_more = p.has_more;
       if (p.cursor !== undefined) merged.cursor = p.cursor;
-      if (p.status_code !== undefined) merged.status_code = p.status_code;
+      const pc = p.status_code !== undefined ? p.status_code : p.statusCode;
+      if (pc !== undefined && firstCode === undefined) firstCode = pc;
+    }
+    if (firstCode !== undefined && (!sawPayload || firstCode === 0)) {
+      merged.status_code = firstCode;
     }
     return merged;
   }
@@ -312,15 +383,15 @@
     try {
       const p = String(url).split('?')[0].replace(/^https?:\/\/[^/]+/, '');
       if (!p || !p.startsWith('/aweme')) return;   // 只关心数据接口
+      const existed = seen.has(p);
+      if (!existed && seen.size >= 80) return;
       const cur = seen.get(p) || { n: 0, hit: 0 };
       cur.n++;
       if (hit) cur.hit++;
       seen.set(p, cur);
-      if (seen.size <= 80) {
-        window.postMessage({
-          channel: CHANNEL, kind: 'seen', path: p, count: cur.n, hit: cur.hit
-        }, '*');
-      }
+      window.postMessage({
+        channel: CHANNEL, kind: 'seen', path: p, count: cur.n, hit: cur.hit
+      }, TARGET_ORIGIN);
     } catch (e) {}
   }
 
@@ -329,10 +400,12 @@
   // ============================================================
 
   function handleResponse(url, text, kindHint) {
-    if (!text || text.length < 8) return;
-    // 非 JSON 快速排除
-    const head = text.slice(0, 16).trim();
-    if (head[0] !== '{' && head[0] !== '[' && text.indexOf('\u001e') !== 0 && text.indexOf('{"') < 0) {
+    if (!text || text.length < 2) return;
+    // 非 JSON 快速排除（兼容 BOM、空白缩进、\x1e 与 JSONP）
+    const cleaned = text.replace(/^\uFEFF/, '').trimStart().replace(/^\u001e+/, '').trimStart();
+    if (!cleaned) return;
+    const ch = cleaned[0];
+    if (ch !== '{' && ch !== '[' && !/^[\w$.]+\s*\(/.test(cleaned) && text.indexOf('{"') < 0) {
       return;
     }
 
@@ -376,7 +449,7 @@
           cursor: body.cursor
         },
         ts: Date.now()
-      }, '*');
+      }, TARGET_ORIGIN);
     } catch (e) {}
   }
 
@@ -384,11 +457,23 @@
   //  7. Hook XHR
   // ============================================================
 
+  function resolveUrl(url) {
+    const raw = String(url || '');
+    if (!raw) return '';
+    try {
+      const base = (typeof location !== 'undefined' && location.href) ? location.href : 'https://www.douyin.com/';
+      return new URL(raw, base).href;
+    } catch (e) {
+      return raw;
+    }
+  }
+
   function shouldIntercept(url) {
-    if (!url) return false;
-    if (!/douyin\.com|amemv\.com|snssdk\.com/.test(url)) return false;
+    const full = resolveUrl(url);
+    if (!full) return false;
+    if (!/douyin\.com|amemv\.com|snssdk\.com/.test(full)) return false;
     // 排除埋点、静态资源
-    if (/\/monitor_?browser|log\.snssdk|\/webcast\/|\.(js|css|png|jpe?g|webp|gif|svg|woff2?)(\?|$)/.test(url)) {
+    if (/\/monitor_?browser|log\.snssdk|\/webcast\/|\.(js|css|png|jpe?g|webp|gif|svg|woff2?)(\?|$)/.test(full)) {
       return false;
     }
     return true;
@@ -399,17 +484,19 @@
   const origSend = XHR.send;
 
   XHR.open = function (method, url) {
-    try { this.__dy_meta = { method: String(method), url: String(url) }; } catch (e) {}
+    try { this.__dy_meta = { method: String(method), url: resolveUrl(url) }; } catch (e) {}
     return origOpen.apply(this, arguments);
   };
 
   XHR.send = function () {
     try {
-      const meta = this.__dy_meta;
-      if (meta && shouldIntercept(meta.url)) {
+      if (!this.__dy_bound) {
+        this.__dy_bound = true;
         this.addEventListener('load', function () {
           try {
-            const u = this.responseURL || meta.url;
+            const meta = this.__dy_meta;
+            const u = this.responseURL || (meta && meta.url) || '';
+            if (!shouldIntercept(u)) return;
             // responseType 为 json 时用 response，否则用 responseText
             let txt = null;
             if (this.responseType === '' || this.responseType === 'text') {
@@ -434,19 +521,20 @@
   const origFetch = window.fetch;
   if (typeof origFetch === 'function') {
     window.fetch = function (input, init) {
-      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      const rawUrl = typeof input === 'string' ? input : (input && input.url) || '';
+      const fullUrl = resolveUrl(rawUrl);
+      const fromApiChannel = bypassDepth > 0;
       const p = origFetch.apply(this, arguments);
       try {
-        if (shouldIntercept(url)) {
+        if (!fromApiChannel && shouldIntercept(fullUrl)) {
           p.then(function (res) {
             try {
               const ct = res.headers.get('content-type') || '';
-              if (!/json|text\/plain|text\/html|octet-stream/i.test(ct) && !/douyin|amemv/.test(ct)) {
-                // 有些流式响应 content-type 是 application/x-ndjson 或不标准，仍尝试
-                if (!/stream|ndjson/i.test(ct)) return;
+              if (ct && !/json|text\/plain|text\/html|octet-stream|stream|ndjson|javascript|douyin|amemv/i.test(ct)) {
+                return;
               }
               res.clone().text().then(function (t) {
-                try { handleResponse(res.url || url, t); } catch (e) {}
+                try { handleResponse(res.url || fullUrl, t); } catch (e) {}
               }).catch(function () {});
             } catch (e) {}
           }).catch(function () {});
@@ -474,14 +562,14 @@
       window.postMessage({
         channel: CHANNEL, kind: 'api-res', rid: rid,
         ok: !!ok, result: result || null, error: error || null
-      }, '*');
+      }, TARGET_ORIGIN);
     } catch (e) {}
   }
 
   function handleApiRequest(d) {
     const url = String(d.url || '');
     // 只允许抖音域：这一层是硬护栏，防止被页面脚本诱导去请求别处
-    if (!/^https?:\/\/(www\.)?douyin\.com\//.test(url)) {
+    if (!/^https?:\/\/([a-z0-9-]+\.)?douyin\.com\//i.test(url)) {
       postApiRes(d.rid, false, null, '只允许请求 douyin.com');
       return;
     }
@@ -489,7 +577,15 @@
     try { f = (typeof window.fetch === 'function') ? window.fetch : null; } catch (e) {}
     if (!f) { postApiRes(d.rid, false, null, '当前页面没有 fetch'); return; }
 
-    f.call(window, url, { credentials: 'include', headers: d.headers || {} })
+    let reqPromise;
+    bypassDepth++;
+    try {
+      reqPromise = f.call(window, url, { credentials: 'include', headers: d.headers || {} });
+    } finally {
+      bypassDepth--;
+    }
+
+    reqPromise
       .then(function (r) {
         return r.text().then(function (t) { return { status: r.status, text: t }; });
       })
@@ -568,6 +664,6 @@
   try {
     window.postMessage({
       channel: CHANNEL, kind: 'ready', href: location.href, version: 3
-    }, '*');
+    }, TARGET_ORIGIN);
   } catch (e) {}
 })();

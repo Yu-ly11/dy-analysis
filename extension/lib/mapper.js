@@ -12,18 +12,24 @@
     if (!sec) return '';
     const ms = Number(sec) * 1000;
     if (!isFinite(ms)) return '';
-    return new Date(ms).toISOString();
+    try {
+      const d = new Date(ms);
+      return isNaN(d.getTime()) ? '' : d.toISOString();
+    } catch (e) {
+      return '';
+    }
   }
 
   function localTime(sec) {
     if (!sec) return '';
     const d = new Date(Number(sec) * 1000);
-    if (isNaN(d)) return '';
+    if (isNaN(d.getTime())) return '';
     const p = n => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
   }
 
   function num(v) {
+    if (v === null || v === undefined || v === '') return '';
     const n = Number(v);
     return isFinite(n) ? n : '';
   }
@@ -223,7 +229,7 @@
     const def = TABLES[type];
     if (!def) throw new Error('unknown table type: ' + type);
     let cols = def.columns;
-    if (selectedTitles && selectedTitles.length) {
+    if (Array.isArray(selectedTitles)) {
       // 扩展列参与「勾选筛选」，但不参与「默认全列」：
       // 不传 selectedTitles 时仍然只输出基线列，保证与原版 xlsx 一致。
       const pool = def.columns.concat(def.extras || []);

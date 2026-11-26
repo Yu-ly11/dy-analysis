@@ -62,6 +62,8 @@ export function installWorkbenchSync({ chrome: api = globalThis.chrome, fetch: f
   let config;
   let mutation = Promise.resolve();
   let flushing = null;
+  let syncingActive = false;
+  let queuedForceFlush = false;
   let stopped = false;
   const serial = task => {
     const next = mutation.then(task, task);
@@ -75,9 +77,12 @@ export function installWorkbenchSync({ chrome: api = globalThis.chrome, fetch: f
     sourceId: state?.sourceId || '', pending: Object.keys(state?.outbox || {}).length,
     lastSuccessAt: state?.lastSuccessAt || null, lastAttemptAt: state?.lastAttemptAt || null,
     lastError: state?.lastError || '', failures: state?.failures || 0, nextRetryAt: state?.nextRetryAt || null,
-    synced: state?.synced || 0, syncing: !!flushing
+    synced: state?.synced || 0, syncing: syncingActive
   });
-  const announce = () => { try { api.runtime.sendMessage({ type: 'WORKBENCH_SYNC_STATUS', status: status() }).catch(() => {}); } catch {} };
+  const announce = () => {
+    if (stopped) return;
+    try { api.runtime.sendMessage({ type: 'WORKBENCH_SYNC_STATUS', status: status() }).catch(() => {}); } catch {}
+  };
   function alarm(name, info) { if (!stopped) { try { Promise.resolve(api.alarms.create(name, info)).catch(() => {}); } catch {} } }
   async function load() {
     if (state) return;
@@ -98,10 +103,13 @@ export function installWorkbenchSync({ chrome: api = globalThis.chrome, fetch: f
     if (!enabled()) return 0;
     const snapshot = sourceChanges || await api.storage.local.get(Object.keys(SOURCES));
     let count = 0;
+    let cleaned = false;
     for (const [key, kind] of Object.entries(SOURCES)) {
       if (!(key in snapshot)) continue;
+      const presentIds = new Set();
       for (const data of records(kind, snapshot[key])) {
         const id = data[IDENTIFIERS[kind]];
+        presentIds.add(id);
         const recordKey = `${kind}:${id}`;
         const hash = await fingerprint(data);
         if (!force && state.fingerprints[recordKey] === hash) continue;
@@ -110,8 +118,17 @@ export function installWorkbenchSync({ chrome: api = globalThis.chrome, fetch: f
         state.outbox[recordKey] = { kind, id, revision: state.revision, fingerprint: hash };
         count += 1;
       }
+      // 同步清理已删除源记录的挂起项与指纹，避免删后重采因指纹残留被永久跳过
+      const prefix = `${kind}:`;
+      for (const recordKey of Object.keys(state.fingerprints)) {
+        if (recordKey.startsWith(prefix) && !presentIds.has(recordKey.slice(prefix.length))) {
+          delete state.fingerprints[recordKey];
+          if (state.outbox[recordKey]) delete state.outbox[recordKey];
+          cleaned = true;
+        }
+      }
     }
-    if (count) { await save(); announce(); }
+    if (count || cleaned) { await save(); announce(); }
     return count;
   }
   async function request(settings, path, body) {
@@ -127,9 +144,9 @@ export function installWorkbenchSync({ chrome: api = globalThis.chrome, fetch: f
       const result = await response.json().catch(() => ({}));
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) throw new Error('配对码无效，请从工作台设置复制新的配对码');
-        throw new Error(`工作台请求失败（HTTP ${response.status}）${typeof result.error === 'string' ? '：' + result.error.slice(0, 160) : ''}`);
+        throw new Error(`工作台请求失败（HTTP ${response.status}）${result && typeof result.error === 'string' ? '：' + result.error.slice(0, 160) : ''}`);
       }
-      return result;
+      return result && typeof result === 'object' ? result : {};
     } catch (error) {
       if (error?.name === 'AbortError') throw new Error('连接工作台超时，数据仍保存在待同步队列');
       if (error instanceof TypeError) throw new Error('无法连接本机工作台，请先启动工作台服务');
@@ -139,10 +156,11 @@ export function installWorkbenchSync({ chrome: api = globalThis.chrome, fetch: f
   async function pollMediaRequests(settings, sourceId) {
     if (!refreshVideo) return;
     const pending = await request(settings, `/api/extension/requests?sourceId=${encodeURIComponent(sourceId)}`);
-    const items = Array.isArray(pending) ? pending : pending.items || pending.requests || [];
+    const rawList = Array.isArray(pending) ? pending : (pending && (pending.items || pending.requests)) || [];
+    const items = Array.isArray(rawList) ? rawList : [];
     // The endpoint leases requests. Sequential page requests preserve the collector's active browser channel.
     for (const item of items.slice(0, 2)) {
-      if (!item || typeof item.id !== 'string' || !/^\d+$/.test(String(item.videoId))) continue;
+      if (!item || typeof item.id !== 'string' || !item.id.trim() || !/^\d+$/.test(String(item.videoId))) continue;
       let result;
       try {
         const record = cleanWorkbenchRecord('video', await refreshVideo(String(item.videoId)));
@@ -154,6 +172,7 @@ export function installWorkbenchSync({ chrome: api = globalThis.chrome, fetch: f
   }
   async function doFlush(force = false) {
     const context = await serial(async () => {
+      if (stopped) return null;
       await load();
       if (!enabled() || (!force && state.nextRetryAt > now())) return null;
       await reconcile();
@@ -163,43 +182,55 @@ export function installWorkbenchSync({ chrome: api = globalThis.chrome, fetch: f
     });
     if (!context || stopped) return status();
     const { settings, sourceId, generation } = context;
+    syncingActive = true;
     announce();
     try {
       await request(settings, '/api/extension/heartbeat', { sourceId, extensionVersion: api.runtime.getManifest?.().version || '2.1.0', pendingCount: status().pending });
-      for (let round = 0; round < 4; round++) {
-        const prepared = await serial(async () => {
-          if (state.generation !== generation) return [];
+      let roundsSent = 0;
+      while (roundsSent < 4) {
+        const step = await serial(async () => {
+          if (stopped || state.generation !== generation) return { changes: [], hasMoreOutbox: false };
           const all = await api.storage.local.get(Object.keys(SOURCES));
           const lookup = {};
           for (const [key, kind] of Object.entries(SOURCES)) for (const data of records(kind, all[key])) lookup[`${kind}:${data[IDENTIFIERS[kind]]}`] = data;
           const changes = [];
+          let dropped = false;
           for (const pending of Object.values(state.outbox).slice(0, 100)) {
-            const data = lookup[`${pending.kind}:${pending.id}`];
+            const key = `${pending.kind}:${pending.id}`;
+            const data = lookup[key];
             if (!data) {
-              // Collector deletions never propagate to workbench. Unsynced deleted source records cannot be reconstructed.
-              delete state.outbox[`${pending.kind}:${pending.id}`];
+              // Collector deletions never propagate to workbench. Clean both outbox & fingerprint.
+              delete state.outbox[key];
+              delete state.fingerprints[key];
+              dropped = true;
               continue;
             }
             const currentHash = await fingerprint(data);
             if (currentHash !== pending.fingerprint) {
               state.revision += 1;
-              state.fingerprints[`${pending.kind}:${pending.id}`] = currentHash;
+              state.fingerprints[key] = currentHash;
               Object.assign(pending, { revision: state.revision, fingerprint: currentHash });
             }
             changes.push({ kind: pending.kind, id: pending.id, revision: pending.revision, data });
           }
-          await save();
-          return changes;
+          if (changes.length || dropped) await save();
+          return { changes, hasMoreOutbox: Object.keys(state.outbox).length > 0 };
         });
-        if (!prepared.length) break;
+        const prepared = step.changes;
+        if (!prepared.length) {
+          if (step.hasMoreOutbox && !stopped && state.generation === generation) continue;
+          break;
+        }
+        roundsSent += 1;
         const result = await request(settings, '/api/sync', { sourceId, changes: prepared });
-        if (!Array.isArray(result.accepted)) throw new Error('工作台没有返回逐条同步确认，队列已保留');
+        if (!result || !Array.isArray(result.accepted)) throw new Error('工作台没有返回逐条同步确认，队列已保留');
         const sent = new Map(prepared.map(item => [`${item.kind}:${item.id}`, item.revision]));
         let confirmed = 0;
         let acknowledged = 0;
         await serial(async () => {
-          if (state.generation !== generation) return;
+          if (stopped || state.generation !== generation) return;
           for (const ack of result.accepted) {
+            if (!ack || typeof ack !== 'object') continue;
             const key = `${ack.kind}:${ack.id}`;
             if (sent.get(key) !== ack.revision) continue;
             acknowledged += 1;
@@ -209,45 +240,64 @@ export function installWorkbenchSync({ chrome: api = globalThis.chrome, fetch: f
           await save();
         });
         if (!acknowledged && prepared.some(item => state.outbox[`${item.kind}:${item.id}`]?.revision === item.revision)) throw new Error('工作台尚未确认本批记录，待同步数据已保留');
-        // An acknowledged old revision may leave a newer revision pending. Send it in
-        // the next round instead of mistaking "nothing deleted" for "no acknowledgement".
         if (!acknowledged) break;
       }
       if (!stopped && state.generation === generation) await pollMediaRequests(settings, sourceId);
       await serial(async () => {
-        if (state.generation !== generation) return;
+        if (stopped || state.generation !== generation) return;
         state.lastSuccessAt = now(); state.lastError = ''; state.failures = 0; state.nextRetryAt = 0;
         await save();
       });
-      if (Object.keys(state.outbox).length) alarm(FLUSH_ALARM, { when: now() + 2000 });
+      if (!stopped && Object.keys(state.outbox).length) alarm(FLUSH_ALARM, { when: now() + 2000 });
     } catch (error) {
       await serial(async () => {
-        if (state.generation !== generation) return;
+        if (stopped || state.generation !== generation) return;
         state.failures += 1;
         state.lastError = String(error?.message || error).split(settings.token).join('[配对码]').slice(0, 500);
         state.nextRetryAt = now() + Math.min(300000, 3000 * (2 ** Math.min(state.failures - 1, 7)));
         await save();
         alarm(FLUSH_ALARM, { when: state.nextRetryAt });
       });
+    } finally {
+      syncingActive = false;
     }
     announce();
     return status();
   }
   function flush(force = false) {
-    if (flushing) return flushing;
-    flushing = doFlush(force).finally(() => { flushing = null; announce(); });
+    if (flushing) {
+      if (force) queuedForceFlush = true;
+      return flushing;
+    }
+    const run = async (f) => {
+      try {
+        let res = await doFlush(f);
+        while (queuedForceFlush && !stopped) {
+          queuedForceFlush = false;
+          res = await doFlush(true);
+        }
+        return res;
+      } finally {
+        flushing = null;
+        syncingActive = false;
+      }
+    };
+    flushing = run(force);
     return flushing;
   }
   async function saveConfig(input) {
     const result = await serial(async () => {
       await load();
-      const baseUrl = normalizeWorkbenchUrl(input.baseUrl || config.baseUrl);
+      const rawUrl = Object.prototype.hasOwnProperty.call(input || {}, 'baseUrl') ? input.baseUrl : config.baseUrl;
+      const baseUrl = normalizeWorkbenchUrl(rawUrl);
       const token = typeof input.token === 'string' && input.token.trim() ? input.token.trim() : config.token;
       if (input.enabled && (!token || token.length < 16)) throw new Error('请输入工作台设置页提供的完整配对码');
       if (baseUrl !== config.baseUrl && input.enabled && !input.token?.trim()) throw new Error('更换工作台地址时，请重新填写配对码');
       const changed = baseUrl !== config.baseUrl || token !== config.token;
+      const toggled = !!input.enabled !== !!config.enabled;
       config = { baseUrl, token: token || '', enabled: !!input.enabled };
-      if (changed) { state.generation += 1; state.fingerprints = {}; state.outbox = {}; state.synced = 0; }
+      if (changed || toggled) state.generation += 1;
+      if (changed) { state.fingerprints = {}; state.outbox = {}; state.synced = 0; }
       state.lastError = ''; state.nextRetryAt = 0; state.failures = 0;
       await api.storage.local.set({ [CONFIG_KEY]: config, [STATE_KEY]: state });
       if (enabled()) { await reconcile(); alarm(PERIODIC_ALARM, { periodInMinutes: 0.5 }); }
@@ -265,17 +315,38 @@ export function installWorkbenchSync({ chrome: api = globalThis.chrome, fetch: f
     return { ok: true, message: '已通过配对验证，本机工作台可连接' };
   }
   async function autoConnect(input = {}) {
-    const baseUrl = normalizeWorkbenchUrl(input.baseUrl || 'http://127.0.0.1:4173');
-    const response = await fetcher(baseUrl + '/api/extension/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(8000) });
-    const result = await response.json();
-    if (!response.ok || !result.pairingToken) throw new Error(result.error || '本机工作台尚未启动，请先运行 npm run dev 或 npm run start');
+    const baseUrl = normalizeWorkbenchUrl(Object.prototype.hasOwnProperty.call(input || {}, 'baseUrl') ? input.baseUrl : 'http://127.0.0.1:4173');
+    let response;
+    try {
+      response = await fetcher(baseUrl + '/api/extension/pair', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+        credentials: 'omit',
+        redirect: 'error',
+        signal: AbortSignal.timeout(8000)
+      });
+    } catch (error) {
+      if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw new Error('连接本机工作台超时，请确认工作台服务正在运行');
+      if (error instanceof TypeError) throw new Error('本机工作台尚未启动，请先运行 npm run dev 或 npm run start');
+      throw error;
+    }
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || !result || !result.pairingToken) {
+      throw new Error((result && typeof result.error === 'string' && result.error) || '本机工作台尚未启动，请先运行 npm run dev 或 npm run start');
+    }
     return saveConfig({ enabled: true, baseUrl, token: result.pairingToken });
   }
   const onStorage = (changes, area) => {
     if (area !== 'local' || stopped) return;
     const relevant = Object.fromEntries(Object.keys(SOURCES).filter(key => key in changes).map(key => [key, changes[key].newValue]));
     if (!Object.keys(relevant).length) return;
-    void serial(async () => { await load(); const added = await reconcile(relevant); if (added) alarm(FLUSH_ALARM, { when: now() + 1500 }); }).catch(() => {});
+    void serial(async () => {
+      if (stopped) return;
+      await load();
+      const added = await reconcile(relevant);
+      if (added) alarm(FLUSH_ALARM, { when: now() + 1500 });
+    }).catch(() => {});
   };
   const onAlarm = alarmInfo => { if ([PERIODIC_ALARM, FLUSH_ALARM].includes(alarmInfo.name) && !stopped) void flush().catch(() => {}); };
   const onMessage = (msg, sender, sendResponse) => {
@@ -295,7 +366,7 @@ export function installWorkbenchSync({ chrome: api = globalThis.chrome, fetch: f
   api.runtime.onMessage.addListener(onMessage);
   const ready = serial(async () => {
     await load();
-    if (enabled()) { await reconcile(); alarm(PERIODIC_ALARM, { periodInMinutes: 0.5 }); alarm(FLUSH_ALARM, { when: now() + 1000 }); }
+    if (enabled() && !stopped) { await reconcile(); alarm(PERIODIC_ALARM, { periodInMinutes: 0.5 }); alarm(FLUSH_ALARM, { when: now() + 1000 }); }
     return status();
   });
   ready.catch(() => {});
@@ -303,6 +374,14 @@ export function installWorkbenchSync({ chrome: api = globalThis.chrome, fetch: f
     ready, flush, saveConfig, testConnection,
     getStatus: () => serial(async () => { await load(); return status(); }),
     settle: () => mutation,
-    dispose() { stopped = true; api.storage.onChanged.removeListener?.(onStorage); api.alarms.onAlarm.removeListener?.(onAlarm); api.runtime.onMessage.removeListener?.(onMessage); }
+    dispose() {
+      stopped = true;
+      queuedForceFlush = false;
+      api.storage.onChanged.removeListener?.(onStorage);
+      api.alarms.onAlarm.removeListener?.(onAlarm);
+      api.runtime.onMessage.removeListener?.(onMessage);
+      try { Promise.resolve(api.alarms.clear(PERIODIC_ALARM)).catch(() => {}); } catch {}
+      try { Promise.resolve(api.alarms.clear(FLUSH_ALARM)).catch(() => {}); } catch {}
+    }
   };
 }

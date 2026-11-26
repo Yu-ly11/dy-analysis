@@ -48,9 +48,22 @@
 
     const now = dosDateTime(new Date());
 
-    for (const f of files) {
-      const nameBytes = encodeUTF8(f.name);
-      const data = typeof f.data === 'string' ? encodeUTF8(f.data) : f.data;
+    for (const f of (files || [])) {
+      const nameBytes = encodeUTF8(f && f.name != null ? String(f.name) : 'file');
+      let data;
+      if (typeof f.data === 'string') {
+        data = encodeUTF8(f.data);
+      } else if (f.data instanceof Uint8Array) {
+        data = f.data;
+      } else if (f.data instanceof ArrayBuffer) {
+        data = new Uint8Array(f.data);
+      } else if (ArrayBuffer.isView(f.data)) {
+        data = new Uint8Array(f.data.buffer, f.data.byteOffset, f.data.byteLength);
+      } else {
+        data = new Uint8Array(0);
+      }
+      if (nameBytes.length > 0xffff) throw new Error('文件名过长，超出 ZIP 格式上限');
+      if (data.length > 0xffffffff || offset > 0xffffffff) throw new Error('文件体积过大，超出 ZIP32 上限');
       const crc = crc32(data);
 
       const local = []

@@ -9,6 +9,25 @@
   let currentTaskId = null;
   let currentMode = 'keyword';
 
+  function escHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function send(msg) {
+    return new Promise(resolve => {
+      try {
+        chrome.runtime.sendMessage(msg, res => {
+          if (chrome.runtime.lastError) resolve({ ok: false, error: chrome.runtime.lastError.message });
+          else resolve(res || { ok: false, error: '无响应' });
+        });
+      } catch (e) {
+        resolve({ ok: false, error: String(e && e.message || e) });
+      }
+    });
+  }
+
   // ---------------- Tab 切换 ----------------
   document.querySelectorAll('.tab').forEach(tab => {
     tab.addEventListener('click', () => {
@@ -53,13 +72,12 @@
   });
 
   // ---------------- 统计 ----------------
-  function refreshStats() {
-    chrome.runtime.sendMessage({ type: 'GET_STATS' }, res => {
-      if (!res || !res.ok) return;
-      $('cVideo').textContent = res.videos;
-      $('cAuthor').textContent = res.authors;
-      $('cComment').textContent = res.comments;
-    });
+  async function refreshStats() {
+    const res = await send({ type: 'GET_STATS' });
+    if (!res || !res.ok) return;
+    $('cVideo').textContent = res.videos;
+    $('cAuthor').textContent = res.authors;
+    $('cComment').textContent = res.comments;
   }
 
   // ---------------- 工具 ----------------
@@ -85,26 +103,27 @@
   }
 
   // ---------------- 开始采集 ----------------
-  $('btnCollect').addEventListener('click', () => {
+  $('btnCollect').addEventListener('click', async () => {
     const type = $('collectType').value;
     const btn = $('btnCollect');
-
-    $('progress').classList.add('show');
-    $('log').innerHTML = '';
-    setProgress(0);
-    currentTaskId = 'task_' + Date.now();
+    if (btn.disabled) return;
 
     if (currentMode === 'keyword') {
       const keywords = parseLines($('kwInput').value);
       if (!keywords.length) { alert('请输入至少一个关键词'); return; }
 
       const targetCount = Math.max(1, Math.min(500, Number($('kwCount').value) || 50));
+      $('kwCount').value = targetCount;
 
+      currentTaskId = 'task_' + Date.now();
+      $('progress').classList.add('show');
+      $('log').innerHTML = '';
+      setProgress(0);
       btn.disabled = true;
       btn.textContent = '采集中…';
       log(`关键词模式：${keywords.length} 个词，每词 ${targetCount} 条`);
 
-      chrome.runtime.sendMessage({
+      const res = await send({
         type: 'KEYWORD_COLLECT',
         taskId: currentTaskId,
         keywords,
@@ -112,18 +131,22 @@
         targetCount,
         sortType: Number($('kwSort').value) || 0,
         publishTime: Number($('kwTime').value) || 0
-      }, res => {
-        btn.disabled = false;
-        btn.textContent = '开始采集';
-        if (!res || !res.ok) log('采集失败：' + (res && res.error || '未知错误'), 'err');
-        refreshStats();
       });
+      btn.disabled = false;
+      btn.textContent = '开始采集';
+      if (!res || !res.ok) log('采集失败：' + ((res && res.error) || '未知错误'), 'err');
+      refreshStats();
       return;
     }
 
     // 链接模式
     let urls = parseLines($('urlInput').value).filter(u => /douyin\.com/.test(u));
     if (!urls.length) { alert('请输入有效的抖音链接，一行一个'); return; }
+
+    currentTaskId = 'task_' + Date.now();
+    $('progress').classList.add('show');
+    $('log').innerHTML = '';
+    setProgress(0);
 
     const limit = Math.max(0, Number($('urlCount').value) || 0);
     if (limit > 0 && urls.length > limit) {
@@ -139,42 +162,58 @@
     btn.textContent = '采集中…';
     log(`链接模式：共 ${urls.length} 条`);
 
-    chrome.runtime.sendMessage({
+    const res = await send({
       type: 'BATCH_COLLECT',
       taskId: currentTaskId,
+      kind: type,
       urls,
       needKeys
-    }, res => {
-      btn.disabled = false;
-      btn.textContent = '开始采集';
-      if (!res || !res.ok) log('采集失败：' + (res && res.error || '未知错误'), 'err');
-      refreshStats();
     });
+    btn.disabled = false;
+    btn.textContent = '开始采集';
+    if (!res || !res.ok) log('采集失败：' + ((res && res.error) || '未知错误'), 'err');
+    refreshStats();
   });
 
   // ---------------- 进度监听 ----------------
   chrome.runtime.onMessage.addListener(msg => {
-    if (!msg || msg.taskId !== currentTaskId) return;
+    if (!msg) return;
+
+    if (msg.type === 'DATA_UPDATED') {
+      refreshStats();
+      return;
+    }
+
+    if (!currentTaskId || msg.taskId !== currentTaskId) return;
 
     // ---- 关键词模式 ----
     if (msg.type === 'KEYWORD_PROGRESS') {
       const e = msg.event || {};
       const baseTotal = e.total || 1;
       const idxPct = ((e.index || 0) / baseTotal) * 100;
-      const innerPct = e.target ? Math.min(1, (e.got || 0) / e.target) * (100 / baseTotal) : 0;
-      setProgress(idxPct + innerPct);
 
       if (e.phase === 'begin') {
+        setProgress(idxPct);
         log(`[${(e.index || 0) + 1}/${baseTotal}] 关键词：${e.keyword}`);
       } else if (e.phase === 'progress') {
+        const innerPct = e.target ? Math.min(1, (e.got || 0) / e.target) * (100 / baseTotal) : 0;
+        setProgress(idxPct + innerPct);
         log(`  已采集 ${e.got}/${e.target}`);
       } else if (e.phase === 'scroll') {
+        const innerPct = e.target ? Math.min(1, (e.got || 0) / e.target) * (100 / baseTotal) : 0;
+        setProgress(idxPct + innerPct);
         const si = e.scrollInfo || {};
         const where = si.used ? ` [${si.used}]` : '';
         const pos = (si.containerTop != null) ? ` 容器位置 ${Math.round(si.containerTop)}` : '';
         log(`  第 ${e.scrolls} 次滚动${where}${pos} · 已采 ${e.got}/${e.target}`);
       } else if (e.phase === 'done') {
-        log(`  ✓ 「${e.keyword}」完成，共 ${e.count} 条`, 'ok');
+        setProgress(((e.index || 0) + 1) / baseTotal * 100);
+        const cnt = e.count || 0;
+        if (cnt === 0) {
+          log(`  ✗ 「${e.keyword}」采到 0 条：${e.reason || '无数据'}`, 'err');
+        } else {
+          log(`  ✓ 「${e.keyword}」完成，共 ${cnt} 条${e.reason ? '（' + e.reason + '）' : ''}`, 'ok');
+        }
       } else if (e.phase === 'wait') {
         log(`  等待 ${(e.delay / 1000).toFixed(1)}s…`);
       }
@@ -182,7 +221,8 @@
 
     if (msg.type === 'KEYWORD_DONE') {
       setProgress(100);
-      log(`全部完成：${msg.total} 个关键词，共采集 ${msg.got} 条`, 'ok');
+      if (msg.error) log(`采集失败：${msg.error}`, 'err');
+      else log(`全部完成：${msg.total} 个关键词，共采集 ${msg.got} 条`, 'ok');
       refreshStats();
     }
 
@@ -190,7 +230,7 @@
     if (msg.type === 'BATCH_PROGRESS') {
       const e = msg.event || {};
       if (e.phase === 'start') {
-        setProgress((e.index / e.total) * 100);
+        setProgress((e.index / Math.max(1, e.total)) * 100);
         log(`[${e.index + 1}/${e.total}] 打开 ${e.url}`);
       } else if (e.phase === 'done') {
         log(e.ok ? '  ✓ 已捕获' : '  ✗ 超时未捕获', e.ok ? 'ok' : 'err');
@@ -201,11 +241,8 @@
 
     if (msg.type === 'BATCH_DONE') {
       setProgress(100);
-      log(`完成：成功 ${msg.ok} / ${msg.total}，失败 ${msg.failed}`, msg.failed ? 'err' : 'ok');
-      refreshStats();
-    }
-
-    if (msg.type === 'DATA_UPDATED') {
+      if (msg.error) log(`采集失败：${msg.error}`, 'err');
+      else log(`完成：成功 ${msg.ok} / ${msg.total}，失败 ${msg.failed}`, msg.failed ? 'err' : 'ok');
       refreshStats();
     }
   });
@@ -219,7 +256,8 @@
     def.columns.forEach((c, i) => {
       const label = document.createElement('label');
       label.style.cssText = 'display:inline-block;width:48%;font-size:12px;margin:2px 0';
-      label.innerHTML = `<input type="checkbox" id="col_${i}" value="${c.title}" checked> ${c.title}`;
+      const title = escHtml(c.title);
+      label.innerHTML = `<input type="checkbox" id="col_${i}" value="${title}" checked> ${title}`;
       box.appendChild(label);
     });
   }
@@ -230,12 +268,18 @@
 
   $('exportType').addEventListener('change', renderColumns);
 
-  function fetchData(kind) {
-    return new Promise(resolve => {
-      chrome.runtime.sendMessage({ type: 'GET_DATA', kind }, res => {
-        resolve((res && res.ok && res.list) || []);
+  async function fetchData(kind) {
+    const res = await send({ type: 'GET_DATA', kind });
+    let rows = (res && res.ok && res.list) || [];
+    if (kind === 'video' && rows.length) {
+      const au = await send({ type: 'GET_DATA', kind: 'author' });
+      const index = {};
+      ((au && au.ok && au.list) || []).forEach(a => {
+        if (a && a.sec_uid) index[a.sec_uid] = a;
       });
-    });
+      rows = window.DYMapper.enrichVideos(rows, index);
+    }
+    return rows;
   }
 
   function stamp() {
@@ -247,16 +291,19 @@
   function downloadBlob(blob, filename) {
     const url = URL.createObjectURL(blob);
     chrome.downloads.download({ url, filename, saveAs: true }, () => {
+      void chrome.runtime.lastError;
       setTimeout(() => URL.revokeObjectURL(url), 60000);
     });
   }
 
   $('btnXlsx').addEventListener('click', async () => {
     const type = $('exportType').value;
+    const cols = selectedColumns();
+    if (!cols.length) { alert('请至少选择一列'); return; }
     const rows = await fetchData(type);
     if (!rows.length) { alert('暂无数据，请先采集'); return; }
 
-    const s = window.DYMapper.toSheet(type, rows, selectedColumns());
+    const s = window.DYMapper.toSheet(type, rows, cols);
     const aoa = [s.header].concat(s.body);
     const blob = window.DYXlsx.buildXlsx(aoa, {
       sheetName: s.name,
@@ -267,10 +314,12 @@
 
   $('btnCsv').addEventListener('click', async () => {
     const type = $('exportType').value;
+    const cols = selectedColumns();
+    if (!cols.length) { alert('请至少选择一列'); return; }
     const rows = await fetchData(type);
     if (!rows.length) { alert('暂无数据，请先采集'); return; }
 
-    const s = window.DYMapper.toSheet(type, rows, selectedColumns());
+    const s = window.DYMapper.toSheet(type, rows, cols);
     const esc = v => {
       const str = v == null ? '' : String(v);
       return /[",\n\r]/.test(str) ? '"' + str.replace(/"/g, '""') + '"' : str;
@@ -283,12 +332,15 @@
 
   $('btnCopy').addEventListener('click', async () => {
     const type = $('exportType').value;
+    const cols = selectedColumns();
+    if (!cols.length) { alert('请至少选择一列'); return; }
     const rows = await fetchData(type);
     if (!rows.length) { alert('暂无数据，请先采集'); return; }
 
-    const s = window.DYMapper.toSheet(type, rows, selectedColumns());
-    const lines = [s.header.join('\t')]
-      .concat(s.body.map(r => r.map(v => String(v == null ? '' : v).replace(/[\t\r\n]/g, ' ')).join('\t')));
+    const s = window.DYMapper.toSheet(type, rows, cols);
+    const clean = v => String(v == null ? '' : v).replace(/[\t\r\n]/g, ' ');
+    const lines = [s.header.map(clean).join('\t')]
+      .concat(s.body.map(r => r.map(clean).join('\t')));
 
     try {
       await navigator.clipboard.writeText(lines.join('\n'));
@@ -300,42 +352,55 @@
   });
 
   // ---------------- 设置 ----------------
-  function loadSettings() {
-    chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, res => {
-      if (!res || !res.ok) return;
-      const s = res.settings;
-      $('minDelay').value = s.minDelay;
-      $('maxDelay').value = s.maxDelay;
-      $('pageTimeout').value = s.pageTimeout;
-      $('scrollTimes').value = s.scrollTimes;
-      $('openInForeground').value = s.openInForeground ? '1' : '0';
-    });
+  async function loadSettings() {
+    const res = await send({ type: 'GET_SETTINGS' });
+    if (!res || !res.ok) return;
+    const s = res.settings;
+    $('minDelay').value = s.minDelay;
+    $('maxDelay').value = s.maxDelay;
+    $('pageTimeout').value = s.pageTimeout;
+    $('scrollTimes').value = s.scrollTimes;
+    $('openInForeground').value = s.openInForeground ? '1' : '0';
   }
 
-  $('btnSaveSetting').addEventListener('click', () => {
-    chrome.runtime.sendMessage({
+  $('btnSaveSetting').addEventListener('click', async () => {
+    const minDelay = Math.max(500, Number($('minDelay').value) || 2500);
+    const maxDelay = Math.max(minDelay, Number($('maxDelay').value) || 6000);
+    const pageTimeout = Math.max(5000, Number($('pageTimeout').value) || 20000);
+    const scrollTimes = Math.max(0, Math.min(20, Number.isFinite(Number($('scrollTimes').value)) ? Number($('scrollTimes').value) : 3));
+    $('minDelay').value = minDelay;
+    $('maxDelay').value = maxDelay;
+    $('pageTimeout').value = pageTimeout;
+    $('scrollTimes').value = scrollTimes;
+
+    const r = await send({
       type: 'SET_SETTINGS',
       settings: {
-        minDelay: Number($('minDelay').value),
-        maxDelay: Number($('maxDelay').value),
-        pageTimeout: Number($('pageTimeout').value),
-        scrollTimes: Number($('scrollTimes').value),
+        minDelay,
+        maxDelay,
+        pageTimeout,
+        scrollTimes,
         openInForeground: $('openInForeground').value === '1'
       }
-    }, () => {
+    });
+    if (r && r.ok) {
       $('btnSaveSetting').textContent = '已保存 ✓';
       setTimeout(() => { $('btnSaveSetting').textContent = '保存设置'; }, 1500);
-    });
+    } else {
+      alert('保存失败：' + ((r && r.error) || '未知错误'));
+    }
   });
 
-  $('btnClearVideo').addEventListener('click', () => {
+  $('btnClearVideo').addEventListener('click', async () => {
     if (!confirm('确定清空所有视频数据？')) return;
-    chrome.runtime.sendMessage({ type: 'CLEAR', kind: 'video' }, refreshStats);
+    await send({ type: 'CLEAR', kind: 'video' });
+    refreshStats();
   });
 
-  $('btnClearAll').addEventListener('click', () => {
+  $('btnClearAll').addEventListener('click', async () => {
     if (!confirm('确定清空全部数据（视频 / 达人 / 评论）？不可恢复。')) return;
-    chrome.runtime.sendMessage({ type: 'CLEAR', kind: 'all' }, refreshStats);
+    await send({ type: 'CLEAR', kind: 'all' });
+    refreshStats();
   });
 
   // ---------------- 接口日志（调试用） ----------------
@@ -352,7 +417,7 @@
       box.innerHTML = '<div style="color:#999">暂无记录。请先打开抖音页面或跑一次采集。</div>';
     } else {
       box.innerHTML = keys.map(k =>
-        `<div><span style="color:#fe2c55">${String(seen[k]).padStart(3)}</span>  ${k}</div>`
+        `<div><span style="color:#fe2c55">${String(seen[k]).padStart(3)}</span>  ${escHtml(k)}</div>`
       ).join('');
     }
     box.style.display = 'block';
@@ -375,10 +440,10 @@
       $('btnCopySeen').textContent = '已复制 ✓';
       setTimeout(() => { $('btnCopySeen').textContent = '复制日志'; }, 1500);
       $('seenBox').innerHTML = '<div style="color:#14a44d">已复制到剪贴板，直接粘贴给我即可。</div>' +
-        keys.map(k => `<div><span style="color:#fe2c55">${String(seen[k]).padStart(3)}</span>  ${k}</div>`).join('');
+        keys.map(k => `<div><span style="color:#fe2c55">${String(seen[k]).padStart(3)}</span>  ${escHtml(k)}</div>`).join('');
       $('seenBox').style.display = 'block';
     } catch (e) {
-      $('seenBox').innerHTML = '<div style="white-space:pre-wrap;color:#555">' + text + '</div>';
+      $('seenBox').innerHTML = '<div style="white-space:pre-wrap;color:#555">' + escHtml(text) + '</div>';
       $('seenBox').style.display = 'block';
     }
   });

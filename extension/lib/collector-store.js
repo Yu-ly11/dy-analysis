@@ -1,6 +1,21 @@
 // Data persistence and batch membership are independent of tab scheduling.
 export function createCollectorStore({ chrome, notify }) {
-const state={activeBatch:null,activeBatchCounter:0,activeBatchKeys:null,activeBatchVideoIds:new Set()};
+const state = {
+  activeBatch: null,
+  activeBatchCounter: 0,
+  activeBatchKeys: null,
+  activeBatchTabIds: null,
+  activeBatchVideoIds: new Set(),
+  activeBatchAuthorIds: new Set(),
+  activeBatchCommentIds: new Set()
+};
+let storageQueue = Promise.resolve();
+function withStorageLock(task) {
+  const next = storageQueue.then(task, task);
+  storageQueue = next.catch(() => {});
+  return next;
+}
+
 const STORE_KEYS = {
   VIDEOS: 'dy_videos',       // { [aweme_id]: record }
   AUTHORS: 'dy_authors',     // { [sec_uid]: record }
@@ -25,7 +40,7 @@ const DEFAULT_SETTINGS = {
 
 const MANUAL_BATCH = 'manual';
 
-function beginBatch(label, type, keyword, keys) {
+function beginBatch(label, type, keyword, keys, tabIds) {
   const id = 'b_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
   state.activeBatch = {
     id,
@@ -36,35 +51,56 @@ function beginBatch(label, type, keyword, keys) {
   };
   state.activeBatchCounter = 0;
   state.activeBatchVideoIds = new Set();
+  state.activeBatchAuthorIds = new Set();
+  state.activeBatchCommentIds = new Set();
   state.activeBatchKeys = (keys && keys.length) ? new Set(keys) : null;
+  state.activeBatchTabIds = (tabIds && tabIds.length) ? new Set(tabIds) : null;
   return state.activeBatch;
+}
+
+function addBatchTab(tabId) {
+  if (tabId == null || !state.activeBatch) return;
+  if (!state.activeBatchTabIds) state.activeBatchTabIds = new Set();
+  state.activeBatchTabIds.add(tabId);
 }
 
 function getActiveBatchId() {
   return state.activeBatch ? state.activeBatch.id : MANUAL_BATCH;
 }
 
-async function endBatch(extraCount) {
-  if (!state.activeBatch) return null;
-  const b = state.activeBatch;
-  const batches = await getStore(STORE_KEYS.BATCHES, []);
-  batches.unshift({
-    id: b.id,
-    label: b.label,
-    type: b.type,
-    keyword: b.keyword,
-    startedAt: b.startedAt,
-    endedAt: Date.now(),
-    count: extraCount !== undefined ? extraCount : state.activeBatchCounter,
-    videoIds: Array.from(state.activeBatchVideoIds)
+function endBatch(extraCount) {
+  return withStorageLock(async () => {
+    if (!state.activeBatch) return null;
+    const b = state.activeBatch;
+    const batches = await getStore(STORE_KEYS.BATCHES, []);
+    const fallbackCount = b.type === 'author'
+      ? (state.activeBatchAuthorIds.size || state.activeBatchCounter)
+      : b.type === 'comment'
+        ? (state.activeBatchCommentIds.size || state.activeBatchCounter)
+        : (state.activeBatchVideoIds.size || state.activeBatchCounter);
+    batches.unshift({
+      id: b.id,
+      label: b.label,
+      type: b.type,
+      keyword: b.keyword,
+      startedAt: b.startedAt,
+      endedAt: Date.now(),
+      count: extraCount !== undefined ? extraCount : fallbackCount,
+      videoIds: Array.from(state.activeBatchVideoIds),
+      authorIds: Array.from(state.activeBatchAuthorIds),
+      commentIds: Array.from(state.activeBatchCommentIds)
+    });
+    // 只保留最近 50 个批次
+    await setStore(STORE_KEYS.BATCHES, batches.slice(0, 50));
+    state.activeBatch = null;
+    state.activeBatchCounter = 0;
+    state.activeBatchKeys = null;
+    state.activeBatchTabIds = null;
+    state.activeBatchVideoIds = new Set();
+    state.activeBatchAuthorIds = new Set();
+    state.activeBatchCommentIds = new Set();
+    return b.id;
   });
-  // 只保留最近 50 个批次
-  await setStore(STORE_KEYS.BATCHES, batches.slice(0, 50));
-  state.activeBatch = null;
-  state.activeBatchCounter = 0;
-  state.activeBatchKeys = null;
-  state.activeBatchVideoIds = new Set();
-  return b.id;
 }
 
 function markCompleteness(rec, type) {
@@ -85,6 +121,55 @@ function markCompleteness(rec, type) {
   return rec;
 }
 
+function mergeAuthorRecord(prev, incoming, extra) {
+  const pa = prev || {};
+  const na = incoming || {};
+  const hasPrevFans = pa.follower_count !== undefined && pa.follower_count !== null;
+  const hasNewFans = na.follower_count !== undefined && na.follower_count !== null;
+  return markCompleteness(Object.assign({}, pa, na, {
+    uid: na.uid || pa.uid || '',
+    sec_uid: na.sec_uid || pa.sec_uid || '',
+    unique_id: na.unique_id || pa.unique_id || '',
+    short_id: na.short_id || pa.short_id || '',
+    nickname: na.nickname || pa.nickname || '',
+    signature: na.signature || pa.signature || '',
+    follower_count: hasNewFans ? na.follower_count : (hasPrevFans ? pa.follower_count : undefined),
+    ip_location: na.ip_location || pa.ip_location || '',
+    avatar_thumb: na.avatar_thumb || pa.avatar_thumb || null
+  }, extra || {}), 'author');
+}
+
+function mergeVideoRecord(prev, incoming, extra) {
+  const pv = prev || {};
+  const nv = incoming || {};
+  const pa = pv.author || {};
+  const na = nv.author || {};
+  const ps = pv.statistics || {};
+  const ns = nv.statistics || {};
+  const mergedAuthor = mergeAuthorRecord(pa, na);
+  delete mergedAuthor._missing;
+  delete mergedAuthor._complete;
+  return markCompleteness(Object.assign({}, pv, nv, {
+    desc: nv.desc || pv.desc || '',
+    create_time: nv.create_time || pv.create_time || 0,
+    play_uri: nv.play_uri || pv.play_uri || '',
+    video_url: nv.video_url || pv.video_url || null,
+    cover_url: nv.cover_url || pv.cover_url || null,
+    cover_best: nv.cover_best || pv.cover_best || null,
+    image_urls: (Array.isArray(nv.image_urls) && nv.image_urls.length) ? nv.image_urls : (pv.image_urls || []),
+    music_url: nv.music_url || pv.music_url || '',
+    music_title: nv.music_title || pv.music_title || '',
+    author: mergedAuthor,
+    statistics: Object.assign({}, ps, ns, {
+      digg_count: ns.digg_count != null ? ns.digg_count : ps.digg_count,
+      comment_count: ns.comment_count != null ? ns.comment_count : ps.comment_count,
+      share_count: ns.share_count != null ? ns.share_count : ps.share_count,
+      collect_count: ns.collect_count != null ? ns.collect_count : ps.collect_count,
+      play_count: ns.play_count != null ? ns.play_count : ps.play_count
+    })
+  }, extra || {}), 'video');
+}
+
 async function getStore(key, def) {
   const o = await chrome.storage.local.get(key);
   return o[key] !== undefined ? o[key] : def;
@@ -99,134 +184,248 @@ async function getSettings() {
   return Object.assign({}, DEFAULT_SETTINGS, s || {});
 }
 
-async function ingest(key, payload, href) {
-  const now = Date.now();
+function resolveIngestBatchId(key, meta) {
   const BID0 = getActiveBatchId();
-  let BID = BID0;
-
-  // 被动采集开关：用户自己刷抖音时，页面数据默认不存，
-  // 否则数字会莫名自己往上涨（用户会以为软件在偷偷采集）。
-  if (BID0 === MANUAL_BATCH) {
-    const s = await getSettings();
-    if (!s.passiveCollect) return 0;
-  } else if (state.activeBatchKeys && state.activeBatchKeys.size && !state.activeBatchKeys.has(key)) {
-    // 「页面顺带」触发的数据：搜索页还会自己发推荐/详情请求，
-    // 这些数据照样入库（不然用户想留也留不住），但**不算本批次** ——
-    // 否则「本次采集」导出会混进一堆和关键词无关的视频。
-    BID = MANUAL_BATCH;
+  if (BID0 === MANUAL_BATCH) return MANUAL_BATCH;
+  if (state.activeBatchTabIds && state.activeBatchTabIds.size) {
+    if (!meta || meta.tabId == null || !state.activeBatchTabIds.has(meta.tabId)) {
+      return MANUAL_BATCH;
+    }
   }
-  const countInBatch = BID !== MANUAL_BATCH;
+  if (state.activeBatchKeys && state.activeBatchKeys.size && !state.activeBatchKeys.has(key)) {
+    // 搜索页附带发出的推荐/详情等接口记录归入 manual，避免混入当前批次
+    return MANUAL_BATCH;
+  }
+  return BID0;
+}
 
-  if (key === 'videoDetail' || key === 'feed' || key === 'userPost' || key === 'search' || key === 'searchV1' || key === 'mix') {
-    const items = (payload && payload.items) || [];
-    const users = (payload && payload.users) || [];
-    if (!items.length && !users.length) return 0;
+function ingest(key, payload, href, meta) {
+  return withStorageLock(async () => {
+    const now = Date.now();
+    const BID = resolveIngestBatchId(key, meta);
+
+    // 被动采集开关：非当前批次的数据仅在开启 passiveCollect 时入库
+    if (BID === MANUAL_BATCH) {
+      const s = await getSettings();
+      if (!s.passiveCollect) return 0;
+    }
+    const countInBatch = BID !== MANUAL_BATCH;
+
+    if (key === 'videoDetail' || key === 'feed' || key === 'userPost' || key === 'search' || key === 'searchV1' || key === 'mix') {
+      const items = (payload && payload.items) || [];
+      const users = (payload && payload.users) || [];
+      if (!items.length && !users.length) return 0;
+
+      const videos = await getStore(STORE_KEYS.VIDEOS, {});
+      const authors = await getStore(STORE_KEYS.AUTHORS, {});
+      let added = 0;
+      let addedUsers = 0;
+
+      for (const a of items) {
+        if (!a || !a.aweme_id) continue;
+        const vid = String(a.aweme_id);
+        if (countInBatch) state.activeBatchVideoIds.add(vid);
+        const isNew = !videos[vid];
+        if (isNew) { added++; if (countInBatch) state.activeBatchCounter++; }
+
+        const prev = videos[vid] || {};
+        videos[vid] = mergeVideoRecord(prev, a, {
+          _collectedAt: prev._collectedAt || now,
+          _updatedAt: now,
+          _source: key,
+          _keyword: (meta && meta.keyword) || prev._keyword,
+          // 保留首次采集的批次，便于历史溯源；批次归属同时通过 batch.videoIds 维护
+          _batchId: prev._batchId || BID
+        });
+
+        // 顺便沉淀达人（视频里的 author 通常是精简版）
+        if (a.author && a.author.sec_uid) {
+          const su = String(a.author.sec_uid);
+          const pa = authors[su] || {};
+          if (countInBatch && state.activeBatch && state.activeBatch.type === 'video') {
+            state.activeBatchAuthorIds.add(su);
+          }
+          authors[su] = mergeAuthorRecord(pa, a.author, {
+            _collectedAt: pa._collectedAt || now,
+            _updatedAt: now,
+            _batchId: pa._batchId || BID
+          });
+        }
+      }
+
+      // 搜索结果里直接出现的用户（type=4，数据更完整）
+      for (const u of users) {
+        if (!u || !u.sec_uid) continue;
+        const su = String(u.sec_uid);
+        if (countInBatch) state.activeBatchAuthorIds.add(su);
+        const prev = authors[su] || {};
+        if (!prev._collectedAt) { addedUsers++; if (countInBatch) state.activeBatchCounter++; }
+        authors[su] = mergeAuthorRecord(prev, u, {
+          _collectedAt: prev._collectedAt || now,
+          _updatedAt: now,
+          _source: (meta && meta.source) || prev._source || key,
+          _keyword: (meta && meta.keyword) || prev._keyword,
+          _batchId: prev._batchId || BID
+        });
+      }
+
+      await setStore(STORE_KEYS.VIDEOS, videos);
+      await setStore(STORE_KEYS.AUTHORS, authors);
+
+      if (added || addedUsers) {
+        notify({
+          type: 'DATA_UPDATED',
+          kind: 'video',
+          added,
+          total: Object.keys(videos).length,
+          authors: Object.keys(authors).length,
+          batchId: BID,
+          href
+        });
+      }
+      return added;
+    }
+
+    if (key === 'userProfile') {
+      const list = [];
+      if (payload && payload.user && payload.user.sec_uid) list.push(payload.user);
+      if (payload && Array.isArray(payload.users)) {
+        for (const u of payload.users) {
+          if (u && u.sec_uid) list.push(u);
+        }
+      }
+      if (!list.length) return 0;
+      const authors = await getStore(STORE_KEYS.AUTHORS, {});
+      let added = 0;
+      for (const u of list) {
+        const su = String(u.sec_uid);
+        const prev = authors[su] || {};
+        if (countInBatch) state.activeBatchAuthorIds.add(su);
+        if (!prev._collectedAt) { added++; if (countInBatch) state.activeBatchCounter++; }
+        authors[su] = mergeAuthorRecord(prev, u, {
+          _collectedAt: prev._collectedAt || now,
+          _updatedAt: now,
+          _source: 'userProfile',
+          _batchId: prev._batchId || BID
+        });
+      }
+      await setStore(STORE_KEYS.AUTHORS, authors);
+      notify({ type: 'DATA_UPDATED', kind: 'author', added: added || list.length, total: Object.keys(authors).length, batchId: BID, href });
+      return added || list.length;
+    }
+
+    if (key === 'commentList') {
+      const items = (payload && payload.items) || [];
+      if (!items.length) return 0;
+      const comments = await getStore(STORE_KEYS.COMMENTS, {});
+      let added = 0;
+      for (const c of items) {
+        if (!c || !c.cid) continue;
+        const cid = String(c.cid);
+        if (countInBatch) state.activeBatchCommentIds.add(cid);
+        const prev = comments[cid] || {};
+        if (!prev._collectedAt) { added++; if (countInBatch) state.activeBatchCounter++; }
+        comments[cid] = Object.assign({}, prev, c, {
+          _collectedAt: prev._collectedAt || now,
+          _updatedAt: now,
+          _batchId: prev._batchId || BID
+        });
+      }
+      await setStore(STORE_KEYS.COMMENTS, comments);
+      notify({ type: 'DATA_UPDATED', kind: 'comment', added, total: Object.keys(comments).length, batchId: BID, href });
+      return added;
+    }
+
+    return 0;
+  });
+}
+
+function commitKeywordResult(kind, list, keyword) {
+  return withStorageLock(async () => {
+    if (!list || !list.length) return 0;
+    const now = Date.now();
+    const BID = getActiveBatchId();
+    const countInBatch = BID !== MANUAL_BATCH;
+
+    if (kind === 'author') {
+      const authors = await getStore(STORE_KEYS.AUTHORS, {});
+      for (const u of list) {
+        if (!u || !u.sec_uid) continue;
+        const su = String(u.sec_uid);
+        if (countInBatch) state.activeBatchAuthorIds.add(su);
+        const prev = authors[su] || {};
+        authors[su] = mergeAuthorRecord(prev, u, {
+          _collectedAt: prev._collectedAt || now,
+          _updatedAt: now,
+          _source: 'search',
+          _keyword: keyword,
+          _batchId: prev._batchId || BID
+        });
+        if (countInBatch) state.activeBatchCounter++;
+      }
+      await setStore(STORE_KEYS.AUTHORS, authors);
+      notify({ type: 'DATA_UPDATED', kind: 'author', added: list.length, total: Object.keys(authors).length, batchId: BID });
+      return list.length;
+    }
 
     const videos = await getStore(STORE_KEYS.VIDEOS, {});
     const authors = await getStore(STORE_KEYS.AUTHORS, {});
-    let added = 0;
-    let addedUsers = 0;
-
-    for (const a of items) {
+    for (const a of list) {
       if (!a || !a.aweme_id) continue;
-      if (countInBatch) state.activeBatchVideoIds.add(String(a.aweme_id));
-      const isNew = !videos[a.aweme_id];
-      if (isNew) { added++; if (countInBatch) state.activeBatchCounter++; }
-
-      const prev = videos[a.aweme_id] || {};
-      const merged = Object.assign({}, prev, a, {
+      const vid = String(a.aweme_id);
+      if (countInBatch) state.activeBatchVideoIds.add(vid);
+      const prev = videos[vid] || {};
+      videos[vid] = mergeVideoRecord(prev, a, {
         _collectedAt: prev._collectedAt || now,
         _updatedAt: now,
-        _source: key,
-        // 保留首次采集的批次，便于「本次采集」回溯
+        _source: 'search',
+        _keyword: keyword,
         _batchId: prev._batchId || BID
       });
-      videos[a.aweme_id] = markCompleteness(merged, 'video');
+      if (countInBatch) state.activeBatchCounter++;
 
-      // 顺便沉淀达人（视频里的 author 通常是精简版）
       if (a.author && a.author.sec_uid) {
-        const pa = authors[a.author.sec_uid] || {};
-        // 已有完整数据时不要被精简版覆盖
-        const keepFans = pa.follower_count !== undefined && pa.follower_count !== null;
-        const merged2 = Object.assign({}, pa, a.author, {
-          follower_count: keepFans ? pa.follower_count : a.author.follower_count,
-          signature: pa.signature || a.author.signature,
+        const su = String(a.author.sec_uid);
+        if (countInBatch) state.activeBatchAuthorIds.add(su);
+        const pa = authors[su] || {};
+        authors[su] = mergeAuthorRecord(pa, a.author, {
           _collectedAt: pa._collectedAt || now,
           _updatedAt: now,
           _batchId: pa._batchId || BID
         });
-        authors[a.author.sec_uid] = markCompleteness(merged2, 'author');
       }
     }
-
-    // 搜索结果里直接出现的用户（type=4，数据更完整）
-    for (const u of users) {
-      if (!u || !u.sec_uid) continue;
-      const prev = authors[u.sec_uid] || {};
-      if (!prev._collectedAt) { addedUsers++; if (countInBatch) state.activeBatchCounter++; }
-      const merged = Object.assign({}, prev, u, {
-        _collectedAt: prev._collectedAt || now,
-        _updatedAt: now,
-        _batchId: prev._batchId || BID
-      });
-      authors[u.sec_uid] = markCompleteness(merged, 'author');
-    }
-
     await setStore(STORE_KEYS.VIDEOS, videos);
     await setStore(STORE_KEYS.AUTHORS, authors);
-
-    if (added || addedUsers) {
-      notify({
-        type: 'DATA_UPDATED',
-        kind: 'video',
-        added,
-        total: Object.keys(videos).length,
-        authors: Object.keys(authors).length,
-        batchId: BID,
-        href
-      });
-    }
-    return added;
-  }
-
-  if (key === 'userProfile') {
-    const u = payload && payload.user;
-    if (!u || !u.sec_uid) return 0;
-    const authors = await getStore(STORE_KEYS.AUTHORS, {});
-    const prev = authors[u.sec_uid] || {};
-    if (!prev._collectedAt) { if (countInBatch) state.activeBatchCounter++; }
-    const merged = Object.assign({}, prev, u, {
-      _collectedAt: prev._collectedAt || now,
-      _updatedAt: now,
-      _batchId: prev._batchId || BID
+    notify({
+      type: 'DATA_UPDATED',
+      kind: 'video',
+      added: list.length,
+      total: Object.keys(videos).length,
+      authors: Object.keys(authors).length,
+      batchId: BID
     });
-    authors[u.sec_uid] = markCompleteness(merged, 'author');
-    await setStore(STORE_KEYS.AUTHORS, authors);
-    notify({ type: 'DATA_UPDATED', kind: 'author', added: 1, total: Object.keys(authors).length, batchId: BID, href });
-    return 1;
-  }
-
-  if (key === 'commentList') {
-    const items = (payload && payload.items) || [];
-    if (!items.length) return 0;
-    const comments = await getStore(STORE_KEYS.COMMENTS, {});
-    let added = 0;
-    for (const c of items) {
-      if (!c || !c.cid) continue;
-      const prev = comments[c.cid] || {};
-      if (!prev._collectedAt) { added++; if (countInBatch) state.activeBatchCounter++; }
-      comments[c.cid] = Object.assign({}, prev, c, {
-        _collectedAt: prev._collectedAt || now,
-        _updatedAt: now,
-        _batchId: prev._batchId || BID
-      });
-    }
-    await setStore(STORE_KEYS.COMMENTS, comments);
-    notify({ type: 'DATA_UPDATED', kind: 'comment', added, total: Object.keys(comments).length, batchId: BID, href });
-    return added;
-  }
-
-  return 0;
+    return list.length;
+  });
 }
-return {state,STORE_KEYS,DEFAULT_SETTINGS,MANUAL_BATCH,beginBatch,getActiveBatchId,endBatch,markCompleteness,getStore,setStore,getSettings,ingest};
+
+return {
+  state,
+  STORE_KEYS,
+  DEFAULT_SETTINGS,
+  MANUAL_BATCH,
+  beginBatch,
+  addBatchTab,
+  getActiveBatchId,
+  endBatch,
+  markCompleteness,
+  mergeAuthorRecord,
+  mergeVideoRecord,
+  withStorageLock,
+  getStore,
+  setStore,
+  getSettings,
+  ingest,
+  commitKeywordResult
+};
 }

@@ -10,12 +10,23 @@
   'use strict';
 
   function esc(s) {
-    return String(s == null ? '' : s)
+    // 移除控制字符以及不成对的孤立 UTF-16 代理项，保证生成合法 XML 1.0
+    const raw = String(s == null ? '' : s)
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '')
+      .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
+    return raw
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '');
+      .replace(/"/g, '&quot;');
+  }
+
+  function cleanSheetName(name) {
+    const cleaned = String(name == null ? '' : name)
+      .replace(/[:\\/?*\[\]]/g, '_')
+      .trim()
+      .slice(0, 31);
+    return cleaned || 'Sheet1';
   }
 
   function colName(n) {
@@ -46,7 +57,7 @@
    */
   function buildXlsx(sheetData, opts) {
     opts = opts || {};
-    const sheetName = opts.sheetName || 'Sheet1';
+    const sheetName = cleanSheetName(opts.sheetName || 'Sheet1');
     const rows = sheetData || [];
 
     // 计算列宽
@@ -58,6 +69,7 @@
       const w = (opts.colWidths && opts.colWidths[i]) || 18;
       cols.push(`<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`);
     }
+    const colsXml = cols.length ? `<cols>${cols.join('')}</cols>` : '';
 
     const rowXml = rows.map(function (row, ri) {
       const r = ri + 1;
@@ -71,7 +83,7 @@
     const sheetXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
 <sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
-<cols>${cols.join('')}</cols>
+${colsXml}
 <sheetData>${rowXml}</sheetData>
 </worksheet>`;
 
