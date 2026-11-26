@@ -188,3 +188,106 @@ test('单视频仿写分镜入库、回溯、删除及分析任务批次清理',
   assert.equal(store.getBatch(batch.batchId), null);
   assert.equal(store.getJob(job.id), null);
 });
+
+test('服务连接更新保留密钥、模型探测与用途绑定防呆', { timeout: 30000 }, async t => {
+  const { createServer } = await import('node:http');
+  const { connectionApiKey, upsertServiceConnection, upsertModelProfile, upsertRoleBinding } = await import('../server/modules/settings/service.ts');
+  const store = await fixture(t);
+
+  const mockProvider = createServer((req, res) => {
+    if (req.url === '/v1/models') {
+      assert.equal(req.headers.authorization, 'Bearer secret-token-123');
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ data: [{ id: 'Qwen/Qwen3.5-9B' }, { id: 'deepseek-ai/DeepSeek-V3' }] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+  mockProvider.listen(0, '127.0.0.1');
+  await once(mockProvider, 'listening');
+  t.after(() => new Promise(resolve => { mockProvider.closeAllConnections(); mockProvider.close(resolve); }));
+  const baseUrl = `http://127.0.0.1:${mockProvider.address().port}/v1`;
+
+  // 1. 新建连接并保存密钥；随后仅修改名称和超时，留空 apiKey 应保留原密钥
+  const created = upsertServiceConnection(store, {
+    name: '测试服务',
+    baseUrl,
+    apiKey: 'secret-token-123',
+    timeoutMs: 60000,
+  });
+  assert.equal(created.hasKey, true);
+  assert.equal(connectionApiKey(store, created.id), 'secret-token-123');
+
+  const updatedKeepKey = upsertServiceConnection(store, {
+    id: created.id,
+    name: '测试服务-改名',
+    baseUrl,
+    apiKey: '',
+    timeoutMs: 120000,
+  });
+  assert.equal(updatedKeepKey.name, '测试服务-改名');
+  assert.equal(updatedKeepKey.timeoutMs, 120000);
+  assert.equal(updatedKeepKey.hasKey, true, '留空 apiKey 更新不应清除原密钥');
+  assert.equal(connectionApiKey(store, created.id), 'secret-token-123');
+
+  // 2. 更新模型配置时修改模型名会重置已测状态，仅改别名不重置
+  const profile = upsertModelProfile(store, {
+    connectionId: created.id,
+    name: '视觉模型',
+    model: 'Qwen/Qwen3.5-9B',
+    capabilities: ['vision', 'text'],
+  });
+  store.markProfileTested(profile.id, 'vision');
+  assert.deepEqual(store.getModelProfile(profile.id)?.tested, ['vision']);
+
+  const renamed = upsertModelProfile(store, {
+    id: profile.id,
+    connectionId: created.id,
+    name: '新别名',
+    model: 'Qwen/Qwen3.5-9B',
+    capabilities: ['vision', 'text'],
+  });
+  assert.deepEqual(renamed.tested, ['vision'], '仅改别名应保留已测状态');
+
+  const changedModel = upsertModelProfile(store, {
+    id: profile.id,
+    connectionId: created.id,
+    name: '新别名',
+    model: 'deepseek-ai/DeepSeek-V3',
+    capabilities: ['text'],
+  });
+  assert.deepEqual(changedModel.tested, [], '更换模型名应重置已测状态');
+
+  // 3. 非语音用途不允许绑定 local 本机引擎
+  assert.throws(() => upsertRoleBinding(store, 'vision', { kind: 'local' }), /只有语音识别/);
+  assert.throws(() => upsertRoleBinding(store, 'agent', { kind: 'local' }), /只有语音识别/);
+  assert.throws(() => upsertRoleBinding(store, 'text', { kind: 'local' }), /只有语音识别/);
+  assert.equal(upsertRoleBinding(store, 'asr', { kind: 'local' }).kind, 'local');
+
+  // 4. HTTP 探测连接模型列表接口（使用已保存加密密钥）
+  const app = createWorkbenchServer({ store, port: 4198, startWorker: false });
+  app.server.listen(4198, '127.0.0.1');
+  await once(app.server, 'listening');
+  t.after(() => app.close());
+
+  const probeRes = await fetch('http://127.0.0.1:4198/api/settings/connections/models', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ connectionId: created.id }),
+  });
+  assert.equal(probeRes.status, 200);
+  const probeBody = await probeRes.json();
+  assert.equal(probeBody.ok, true);
+  assert.deepEqual(probeBody.models, ['deepseek-ai/DeepSeek-V3', 'Qwen/Qwen3.5-9B'].sort((a, b) => a.localeCompare(b)));
+
+  // 5. clearKey: true 时才明确清除密钥
+  const cleared = upsertServiceConnection(store, {
+    id: created.id,
+    name: '测试服务-清密钥',
+    baseUrl,
+    clearKey: true,
+  });
+  assert.equal(cleared.hasKey, false);
+  assert.equal(connectionApiKey(store, created.id), '');
+});

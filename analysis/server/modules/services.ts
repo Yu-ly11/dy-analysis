@@ -50,6 +50,13 @@ export interface ApplicationServices {
     capability: string,
     dataDir: string,
   ): Promise<Record<string, any>>;
+  listConnectionModels(
+    config: Pick<ModelConfig, "baseUrl" | "apiKey" | "timeoutMs">,
+  ): Promise<{
+    ok: boolean;
+    elapsedMs: number;
+    models: string[];
+  }>;
   testModelConnection(
     config: ModelConfig,
   ): Promise<{
