@@ -5,7 +5,9 @@ import { ConnectionForm } from "./plugin-connection";
 import { ProfilesPanel } from "./profiles-panel";
 import { RuntimeStatus } from "./runtime-status";
 import { TemplatesPanel } from "./templates-panel";
+
 export function Settings({ tab }: { tab: string }) {
+  const activeTab = tab || "model";
   const labels: Record<string, string> = {
     model: "模型配置",
     connection: "插件连接",
@@ -26,7 +28,7 @@ export function Settings({ tab }: { tab: string }) {
           {["model", "connection", "templates"].map((key) => (
             <button
               key={key}
-              className={`status-tab ${(tab || "model") === key ? "active" : ""}`}
+              className={`status-tab ${activeTab === key ? "active" : ""}`}
               onClick={() => go(`settings/${key}`)}
             >
               {labels[key]}
@@ -34,20 +36,30 @@ export function Settings({ tab }: { tab: string }) {
           ))}
         </div>
       </div>
-      {tab === "connection" ? (
-        <ConnectionForm />
-      ) : tab === "templates" ? (
-        <div className="settings-grid">
-          <TemplatesPanel />
-        </div>
+      {activeTab === "connection" ? (
+        <>
+          <ConnectionForm />
+          <RuntimeStatus />
+        </>
+      ) : activeTab === "templates" ? (
+        <>
+          <div className="settings-single-col">
+            <TemplatesPanel />
+          </div>
+          <RuntimeStatus />
+        </>
       ) : (
-        <div className="settings-grid">
-          <ConnectionsPanel />
-          <ProfilesPanel />
-          <BindingsPanel />
+        <div className="settings-layout">
+          <div className="settings-main-col">
+            <ConnectionsPanel />
+            <ProfilesPanel />
+          </div>
+          <div className="settings-side-col">
+            <BindingsPanel />
+            <RuntimeStatus />
+          </div>
         </div>
       )}
-      <RuntimeStatus />
     </>
   );
 }

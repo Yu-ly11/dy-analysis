@@ -175,6 +175,7 @@ export function upsertServiceConnection(
     name: string;
     baseUrl?: string;
     apiKey?: string;
+    clearKey?: boolean;
     timeoutMs?: number;
   },
 ) {
@@ -189,15 +190,17 @@ export function upsertServiceConnection(
       baseUrl: (input.baseUrl ?? existing.baseUrl).trim().replace(/\/+$/, ""),
       timeoutMs: input.timeoutMs ?? existing.timeoutMs,
     });
-    if (input.apiKey !== undefined) {
+    if (input.clearKey === true) {
       const keys = connectionKeys(store);
-      if (input.apiKey.trim())
-        keys[saved.id] = encrypt(store, input.apiKey.trim());
-      else delete keys[saved.id];
+      delete keys[saved.id];
+      store.setSetting("connection_keys", keys);
+    } else if (typeof input.apiKey === "string" && input.apiKey.trim()) {
+      const keys = connectionKeys(store);
+      keys[saved.id] = encrypt(store, input.apiKey.trim());
       store.setSetting("connection_keys", keys);
     }
     store.addEvent("settings.connection_updated", { id: saved.id });
-    return { ...saved };
+    return store.getServiceConnection(saved.id)!;
   }
   if (!input.baseUrl)
     throw Object.assign(new Error("请填写 API 地址"), { status: 400 });
@@ -314,6 +317,8 @@ export function upsertRoleBinding(
 ) {
   if (!ROLES.includes(role as any))
     throw Object.assign(new Error("用途类型无效"), { status: 400 });
+  if (input.kind === "local" && role !== "asr")
+    throw Object.assign(new Error("只有语音识别支持本机引擎"), { status: 400 });
   if (input.kind === "api") {
     if (!input.profileId)
       throw Object.assign(new Error("API 识别需要选择模型配置"), {

@@ -158,21 +158,27 @@ export class SettingsRepository {
     const capabilities = Array.isArray(input.capabilities)
       ? input.capabilities.filter((c): c is string => typeof c === "string")
       : ["text"];
-    if (input.id)
+    if (input.id) {
+      const existing = this.getModelProfile(input.id);
+      const resetTested =
+        existing &&
+        (existing.connectionId !== input.connectionId ||
+          existing.model !== input.model);
       this.context.db
         .prepare(
-          "UPDATE model_profiles SET connection_id=?,name=?,model=?,capabilities=?,params=?,updated_at=? WHERE id=?",
+          "UPDATE model_profiles SET connection_id=?,name=?,model=?,capabilities=?,tested=?,params=?,updated_at=? WHERE id=?",
         )
         .run(
           input.connectionId,
           input.name,
           input.model,
           JSON.stringify(capabilities),
+          JSON.stringify(resetTested ? [] : existing?.tested || []),
           JSON.stringify(input.params || {}),
           now,
           id,
         );
-    else
+    } else
       this.context.db
         .prepare(
           "INSERT INTO model_profiles(id,connection_id,name,model,capabilities,tested,params,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",

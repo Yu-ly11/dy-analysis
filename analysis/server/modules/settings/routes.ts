@@ -9,6 +9,7 @@ import {
   upsertModelProfile,
   upsertRoleBinding,
   upsertServiceConnection,
+  validateConnectionInput,
   validateModelInput,
 } from "./service.ts";
 
@@ -89,6 +90,44 @@ export async function settingsRoutes(
       }),
     );
   }
+  if (pathname === "/api/settings/connections/models" && method === "POST") {
+    const body = requireRecord(await jsonBody(req));
+    const connection =
+      typeof body.connectionId === "string" && body.connectionId
+        ? store.getServiceConnection(body.connectionId)
+        : null;
+    if (body.connectionId && !connection)
+      throw fail("服务连接不存在", 404);
+    const baseUrl =
+      typeof body.baseUrl === "string" && body.baseUrl.trim()
+        ? body.baseUrl.trim()
+        : connection?.baseUrl || "";
+    const timeoutMs =
+      body.timeoutMs !== undefined
+        ? Number(body.timeoutMs)
+        : connection?.timeoutMs || 15000;
+    validateConnectionInput({
+      name: connection?.name || "模型探测",
+      baseUrl,
+      apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
+      timeoutMs,
+    });
+    const apiKey =
+      typeof body.apiKey === "string" && body.apiKey.trim()
+        ? body.apiKey.trim()
+        : connection
+          ? connectionApiKey(store, connection.id)
+          : "";
+    return json(
+      res,
+      200,
+      await context.services.listConnectionModels({
+        baseUrl,
+        apiKey,
+        timeoutMs,
+      }),
+    );
+  }
   match = /^\/api\/settings\/connections\/([^/]+)$/.exec(pathname);
   if (match && method === "PUT") {
     const body = requireRecord(await jsonBody(req));
@@ -100,6 +139,7 @@ export async function settingsRoutes(
         name: body.name,
         baseUrl: body.baseUrl,
         apiKey: body.apiKey,
+        clearKey: body.clearKey === true,
         timeoutMs: body.timeoutMs,
       }),
     );
